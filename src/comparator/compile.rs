@@ -16,51 +16,15 @@ pub(super) fn compile_or_restore_model(
     model_cache: Option<&ModelCacheContext<'_>>,
 ) -> Result<ModelCompileStep> {
     let out_dir = judge_dir.join("out");
-    let computed_key = if let Some(mc) = model_cache {
-        match compute_model_key_from_ctx(mc, runtime_profile, model_lean_sha256) {
-            Ok(k) => Some(k),
-            Err(err) => {
-                return Ok(ModelCompileStep {
-                    ok: false,
-                    output: empty_cmd_out(),
-                    cache_report: CacheLayerReport::corrupted(None, err.to_string()),
-                    cache_integrity_error: Some(err),
-                });
-            }
-        }
-    } else {
-        None
-    };
+    let computed_key =
+        match compute_optional_model_key(model_cache, runtime_profile, model_lean_sha256) {
+            Ok(k) => k,
+            Err(step) => return Ok(*step),
+        };
 
     if let (Some(mc), Some(ref key)) = (model_cache, &computed_key) {
-        match lookup_model_cache(mc.cache_root, key, &out_dir) {
-            Ok(ModelCacheLookup::Hit(restored)) => {
-                return Ok(ModelCompileStep {
-                    ok: true,
-                    output: restored.output,
-                    cache_report: CacheLayerReport {
-                        status: "hit".to_string(),
-                        key_sha256: Some(key.clone()),
-                        stored: Some(false),
-                        verified_files: Some(restored.verified_files),
-                        elapsed_ms: Some(restored.elapsed_ms),
-                        detail: Some(
-                            "restored verified Model.olean into isolated TempDir; Challenge/Solution/kernels still run fresh"
-                                .to_string(),
-                        ),
-                    },
-                    cache_integrity_error: None,
-                });
-            }
-            Ok(ModelCacheLookup::Miss) => {}
-            Err(err) => {
-                return Ok(ModelCompileStep {
-                    ok: false,
-                    output: empty_cmd_out(),
-                    cache_report: CacheLayerReport::corrupted(Some(key.clone()), err.to_string()),
-                    cache_integrity_error: Some(err),
-                });
-            }
+        if let Some(step) = try_restore_cached_model(mc, key, &out_dir) {
+            return Ok(step);
         }
     }
 
@@ -74,17 +38,85 @@ pub(super) fn compile_or_restore_model(
     ];
     let out = run_in_readonly_runtime_sandbox(sandbox, lean, &args, None)?;
     let elapsed_ms = started.elapsed().as_millis() as u64;
+    Ok(finalize_compiled_model_step(
+        model_cache,
+        computed_key,
+        &out_dir,
+        out,
+        elapsed_ms,
+    ))
+}
+
+fn compute_optional_model_key(
+    model_cache: Option<&ModelCacheContext<'_>>,
+    runtime_profile: RuntimeProfile,
+    model_lean_sha256: &str,
+) -> std::result::Result<Option<String>, Box<ModelCompileStep>> {
+    let Some(mc) = model_cache else {
+        return Ok(None);
+    };
+    compute_model_key_from_ctx(mc, runtime_profile, model_lean_sha256)
+        .map(Some)
+        .map_err(|err| {
+            Box::new(ModelCompileStep {
+                ok: false,
+                output: empty_cmd_out(),
+                cache_report: CacheLayerReport::corrupted(None, err.to_string()),
+                cache_integrity_error: Some(err),
+            })
+        })
+}
+
+fn try_restore_cached_model(
+    mc: &ModelCacheContext<'_>,
+    key: &str,
+    out_dir: &Path,
+) -> Option<ModelCompileStep> {
+    match lookup_model_cache(mc.cache_root, key, out_dir) {
+        Ok(ModelCacheLookup::Hit(restored)) => Some(ModelCompileStep {
+            ok: true,
+            output: restored.output,
+            cache_report: CacheLayerReport {
+                status: "hit".to_string(),
+                key_sha256: Some(key.to_string()),
+                stored: Some(false),
+                verified_files: Some(restored.verified_files),
+                elapsed_ms: Some(restored.elapsed_ms),
+                detail: Some(
+                    "restored verified Model.olean into isolated TempDir; Challenge/Solution/kernels still run fresh"
+                        .to_string(),
+                ),
+            },
+            cache_integrity_error: None,
+        }),
+        Ok(ModelCacheLookup::Miss) => None,
+        Err(err) => Some(ModelCompileStep {
+            ok: false,
+            output: empty_cmd_out(),
+            cache_report: CacheLayerReport::corrupted(Some(key.to_string()), err.to_string()),
+            cache_integrity_error: Some(err),
+        }),
+    }
+}
+
+fn finalize_compiled_model_step(
+    model_cache: Option<&ModelCacheContext<'_>>,
+    computed_key: Option<String>,
+    out_dir: &Path,
+    out: CommandOutput,
+    elapsed_ms: u64,
+) -> ModelCompileStep {
     let ok = !out.timed_out && out.exit_code == 0;
     let (Some(mc), Some(key)) = (model_cache, computed_key) else {
-        return Ok(ModelCompileStep {
+        return ModelCompileStep {
             ok,
             output: out,
             cache_report: CacheLayerReport::disabled(),
             cache_integrity_error: None,
-        });
+        };
     };
     if !ok {
-        return Ok(ModelCompileStep {
+        return ModelCompileStep {
             ok: false,
             output: out,
             cache_report: CacheLayerReport {
@@ -96,21 +128,21 @@ pub(super) fn compile_or_restore_model(
                 detail: Some("Model.lean compilation failed; output not cached".to_string()),
             },
             cache_integrity_error: None,
-        });
+        };
     }
-    match store_model_cache(mc.cache_root, &key, &out_dir, &out) {
-        Ok(outcome) => Ok(ModelCompileStep {
+    match store_model_cache(mc.cache_root, &key, out_dir, &out) {
+        Ok(outcome) => ModelCompileStep {
             ok: true,
             output: out,
             cache_report: make_model_store_report(key, outcome, elapsed_ms),
             cache_integrity_error: None,
-        }),
-        Err(err) => Ok(ModelCompileStep {
+        },
+        Err(err) => ModelCompileStep {
             ok: false,
             output: out,
             cache_report: CacheLayerReport::corrupted(Some(key), err.to_string()),
             cache_integrity_error: Some(err),
-        }),
+        },
     }
 }
 

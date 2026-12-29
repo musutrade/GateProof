@@ -173,15 +173,18 @@ gateprobes-rust-lean verify \
 **`rust-source-risk 0.4.0`** (`rust-treesitter-line-crap-v1`):
 
 - **Module & lint hygiene**: `scripts/check_module_hygiene.py` enforces `<= 850`
-  lines per production `.rs` file and `0` `#[allow(clippy::too_many_arguments)]`
-  suppressions alongside `clippy.toml` (`cognitive-complexity-threshold = 10`).
-- **PR diff-scoped CRAP enforcement**: Every PR modifying production Rust code
-  runs signed `harness-gate quality collect` + `quality evaluate` against
-  `.harness-gate/crap-policy.json` (**`risk.crap <= 30`** fail-closed).
+  lines per production `.rs` file and `0` `#[allow(...)]` / `#![allow(...)]` /
+  `#[expect(...)]` suppressions across `src/` and `tests/`, alongside
+  `[lints.clippy] cognitive_complexity = "deny"` (`clippy.toml`:
+  `cognitive-complexity-threshold = 10`).
+- **Fail-closed CRAP enforcement**: Both PR diff-scoped runs and full `main`
+  runs execute signed `harness-gate quality collect` + `quality evaluate`
+  against `.harness-gate/crap-policy.json` (**`risk.crap <= 10`** fail-closed,
+  `--enforce` by default).
 - **Local commands**:
   ```sh
   harness-gate config check
   python3 scripts/check_module_hygiene.py
   python3 scripts/run_crap_gate.py --diff-base origin/main --enforce
-  python3 scripts/run_crap_gate.py --full --report-only
+  python3 scripts/run_crap_gate.py --full --enforce
   ```

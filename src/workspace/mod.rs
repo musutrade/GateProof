@@ -247,26 +247,31 @@ fn validate_cfg_flag(raw: &str) -> Result<String, WorkspacePrepError> {
         return Err(WorkspacePrepError::unsupported_flag(msg.clone(), msg));
     }
     if let Some((k, v)) = s.split_once('=') {
-        validate_cfg_ident(k, raw)?;
-        let inner = v
-            .strip_prefix('"')
-            .and_then(|rest| rest.strip_suffix('"'))
-            .ok_or_else(|| {
-                let msg =
-                    format!("unsupported `--cfg` value syntax `{raw}` (expected `key=\"value\"`)");
-                WorkspacePrepError::unsupported_flag(msg.clone(), msg)
-            })?;
-        let val_ok = inner
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b'/' | b':'));
-        if !val_ok {
-            let msg = format!("unsupported character in `--cfg` value `{raw}`");
-            return Err(WorkspacePrepError::unsupported_flag(msg.clone(), msg));
-        }
+        validate_cfg_key_value(k, v, raw)?;
         return Ok(s.to_string());
     }
     validate_cfg_ident(s, raw)?;
     Ok(s.to_string())
+}
+
+fn validate_cfg_key_value(k: &str, v: &str, raw: &str) -> Result<(), WorkspacePrepError> {
+    validate_cfg_ident(k, raw)?;
+    let inner = v
+        .strip_prefix('"')
+        .and_then(|rest| rest.strip_suffix('"'))
+        .ok_or_else(|| {
+            let msg =
+                format!("unsupported `--cfg` value syntax `{raw}` (expected `key=\"value\"`)");
+            WorkspacePrepError::unsupported_flag(msg.clone(), msg)
+        })?;
+    let val_ok = inner
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b'/' | b':'));
+    if !val_ok {
+        let msg = format!("unsupported character in `--cfg` value `{raw}`");
+        return Err(WorkspacePrepError::unsupported_flag(msg.clone(), msg));
+    }
+    Ok(())
 }
 
 fn validate_cfg_ident(ident: &str, full: &str) -> Result<(), WorkspacePrepError> {
@@ -319,18 +324,7 @@ pub fn prepare_isolated_workspace(
     let validated_cfgs = validate_build_flags(opts.features, opts.cfg)?;
     let located = locate_workspace_and_target(manifest_path, opts.package)?;
     let static_res = static_precheck_workspace(&located)?;
-    if opts.require_lockfile && !located.has_lockfile {
-        let lock_path = located.ws_root.join("Cargo.lock");
-        let msg = format!(
-            "`require_lockfile` is enabled but Cargo.lock is missing at {}",
-            lock_path.display()
-        );
-        return Err(WorkspacePrepError::lockfile(
-            Some(lock_path.display().to_string()),
-            msg.clone(),
-            msg,
-        ));
-    }
+    ensure_lockfile_if_required(&located, opts.require_lockfile)?;
 
     let (temp, temp_parent_dir) = create_isolated_temp_dir_in(&std::env::temp_dir())?;
     let target_dir = temp.path().join("target");
@@ -346,12 +340,68 @@ pub fn prepare_isolated_workspace(
         target_dir: &target_dir,
     })?;
 
-    let (all_pkgs, extract_dep_ids, target_id) =
-        resolve_metadata_closure(&located, &meta_json, &static_res.parsed_manifests, opts)?;
+    materialize_isolated_workspace(MaterializeWorkspaceArgs {
+        temp,
+        temp_parent_dir,
+        ws_dest,
+        target_dir,
+        located,
+        static_res,
+        meta_json: &meta_json,
+        opts,
+        validated_cfgs,
+    })
+}
 
+fn ensure_lockfile_if_required(
+    located: &LocatedWorkspace,
+    require_lockfile: bool,
+) -> Result<(), WorkspacePrepError> {
+    if require_lockfile && !located.has_lockfile {
+        let lock_path = located.ws_root.join("Cargo.lock");
+        let msg = format!(
+            "`require_lockfile` is enabled but Cargo.lock is missing at {}",
+            lock_path.display()
+        );
+        return Err(WorkspacePrepError::lockfile(
+            Some(lock_path.display().to_string()),
+            msg.clone(),
+            msg,
+        ));
+    }
+    Ok(())
+}
+
+struct MaterializeWorkspaceArgs<'a> {
+    temp: TempDir,
+    temp_parent_dir: PathBuf,
+    ws_dest: PathBuf,
+    target_dir: PathBuf,
+    located: LocatedWorkspace,
+    static_res: StaticPrecheckResult,
+    meta_json: &'a (Value, PathBuf),
+    opts: &'a WorkspaceBuildOptions<'a>,
+    validated_cfgs: Vec<String>,
+}
+
+fn materialize_isolated_workspace(
+    args: MaterializeWorkspaceArgs<'_>,
+) -> Result<IsolatedWorkspace, WorkspacePrepError> {
+    let MaterializeWorkspaceArgs {
+        temp,
+        temp_parent_dir,
+        ws_dest,
+        target_dir,
+        located,
+        static_res,
+        meta_json,
+        opts,
+        validated_cfgs,
+    } = args;
+    let (all_pkgs, extract_dep_ids, target_id) =
+        resolve_metadata_closure(&located, meta_json, &static_res.parsed_manifests, opts)?;
     let mut extra_files_by_dir = static_res.extra_files_by_dir;
     refine_extra_files_with_metadata_targets(&located, &all_pkgs, &mut extra_files_by_dir)?;
-
     copy_closure_into_dest(&located, &all_pkgs, &extra_files_by_dir, &ws_dest)?;
     let rust_sources_sha256 =
         collect_closure_digests(&located, &all_pkgs, &extra_files_by_dir, &ws_dest)?;
@@ -473,6 +523,8 @@ fn finalize_isolated_workspace(
 
 mod manifest;
 use manifest::*;
+mod members;
+use members::*;
 mod precheck;
 #[cfg(test)]
 pub(crate) use precheck::precheck_workspace_reachable_scan_counts;
@@ -491,3 +543,5 @@ mod copy;
 use copy::*;
 mod paths;
 use paths::*;
+#[cfg(test)]
+mod tests;

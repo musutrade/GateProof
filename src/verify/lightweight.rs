@@ -1,62 +1,30 @@
 use super::*;
 
 pub(super) fn run_lightweight(
-    mut ctx: VerifyContext<'_>,
+    ctx: VerifyContext<'_>,
     prelude_text: &str,
     helper_texts: &[String],
     spec_texts: &[String],
 ) -> Result<VerifyReport> {
     let required_theorems = resolve_theorems(ctx.cfg, spec_texts);
-    let injection_diags =
-        collect_lightweight_compat_injection_diags(prelude_text, helper_texts, spec_texts);
-    if !injection_diags.is_empty() {
-        let errors: Vec<String> = injection_diags.iter().map(|d| d.message.clone()).collect();
-        let diag_text = errors.join("\n");
-        return Ok(build_early_failure(EarlyFailureInput {
-            cfg: ctx.cfg,
-            crate_name: ctx.cfg.package.as_deref().unwrap_or("unknown"),
-            inputs: ctx.inputs,
-            cache: ctx.cache_report,
-            doctor: ctx.doctor,
-            runtime: ctx.runtime_inspection.report,
-            baseline_audit: ctx.baseline_audit,
-            required_count: required_theorems.len(),
-            errors,
-            structured: injection_diags,
-            diagnostics: diag_text,
-            started: ctx.started,
-        }));
-    }
-    let isolated = match prepare_isolated_crate_for_config(ctx.cfg, ctx.toolchain) {
-        Ok(iso) => iso,
-        Err(ws_err) => {
-            return Ok(build_workspace_prep_failure_report(
-                ctx,
-                ws_err,
-                required_theorems.len(),
-                false,
-            ));
-        }
+    let ctx = match reject_lightweight_compat_injection(
+        ctx,
+        required_theorems.len(),
+        prelude_text,
+        helper_texts,
+        spec_texts,
+    ) {
+        Ok(ctx) => ctx,
+        Err(report) => return Ok(*report),
     };
-    attach_workspace_inputs(&mut ctx.inputs, &isolated);
+    let (mut ctx, isolated) =
+        match prepare_lightweight_workspace_and_cache(ctx, required_theorems.len()) {
+            Ok(ready) => ready,
+            Err(report) => return Ok(*report),
+        };
     let crate_name = isolated.crate_name.clone();
-    if let Err(cache_err) = finalize_cache_root_after_workspace(&mut ctx, &isolated) {
-        return Ok(build_extract_cache_failure_report(
-            ctx,
-            &crate_name,
-            cache_err,
-            required_theorems.len(),
-            false,
-        ));
-    }
     let extract_key = compute_extract_key_if_cached(&ctx, &isolated)?;
-    let extract_cache_ctx = match (&ctx.cache_root, &extract_key) {
-        (Some(root), Some(key)) => Some(ExtractCacheContext {
-            cache_root: root,
-            cache_key: key,
-        }),
-        _ => None,
-    };
+    let extract_cache_ctx = build_extract_cache_context(&ctx.cache_root, &extract_key);
     let sources = crate::extract::LeanSourceBundle {
         prelude_text,
         helper_texts,
@@ -83,14 +51,7 @@ pub(super) fn run_lightweight(
         ));
     }
 
-    attach_rust_sources_digest(&mut ctx.inputs, result.rust_sources_sha256.clone());
-    if let Some(ref ext) = result.extracted_lean {
-        ctx.inputs.extracted_lean_sha256 = Some(sha256_bytes(ext.as_bytes()));
-    }
-    if let Some(ref model) = result.model_lean {
-        ctx.inputs.model_lean_sha256 = Some(sha256_bytes(model.as_bytes()));
-    }
-
+    attach_extracted_lean_digests(&mut ctx.inputs, &result);
     Ok(build_lightweight_report(
         ctx,
         &crate_name,
@@ -98,6 +59,75 @@ pub(super) fn run_lightweight(
         &required_theorems,
         result,
     ))
+}
+
+fn reject_lightweight_compat_injection<'a>(
+    ctx: VerifyContext<'a>,
+    required_count: usize,
+    prelude_text: &str,
+    helper_texts: &[String],
+    spec_texts: &[String],
+) -> std::result::Result<VerifyContext<'a>, Box<VerifyReport>> {
+    let injection_diags =
+        collect_lightweight_compat_injection_diags(prelude_text, helper_texts, spec_texts);
+    if injection_diags.is_empty() {
+        return Ok(ctx);
+    }
+    let errors: Vec<String> = injection_diags.iter().map(|d| d.message.clone()).collect();
+    let diag_text = errors.join("\n");
+    Err(Box::new(build_early_failure(EarlyFailureInput {
+        cfg: ctx.cfg,
+        crate_name: ctx.cfg.package.as_deref().unwrap_or("unknown"),
+        inputs: ctx.inputs,
+        cache: ctx.cache_report,
+        doctor: ctx.doctor,
+        runtime: ctx.runtime_inspection.report,
+        baseline_audit: ctx.baseline_audit,
+        required_count,
+        errors,
+        structured: injection_diags,
+        diagnostics: diag_text,
+        started: ctx.started,
+    })))
+}
+
+fn prepare_lightweight_workspace_and_cache<'a>(
+    mut ctx: VerifyContext<'a>,
+    required_count: usize,
+) -> std::result::Result<(VerifyContext<'a>, IsolatedWorkspace), Box<VerifyReport>> {
+    let isolated = match prepare_isolated_crate_for_config(ctx.cfg, ctx.toolchain) {
+        Ok(iso) => iso,
+        Err(ws_err) => {
+            return Err(Box::new(build_workspace_prep_failure_report(
+                ctx,
+                ws_err,
+                required_count,
+                false,
+            )));
+        }
+    };
+    attach_workspace_inputs(&mut ctx.inputs, &isolated);
+    let crate_name = isolated.crate_name.clone();
+    if let Err(cache_err) = finalize_cache_root_after_workspace(&mut ctx, &isolated) {
+        return Err(Box::new(build_extract_cache_failure_report(
+            ctx,
+            &crate_name,
+            cache_err,
+            required_count,
+            false,
+        )));
+    }
+    Ok((ctx, isolated))
+}
+
+fn attach_extracted_lean_digests(inputs: &mut InputDigests, result: &ExtractionResult) {
+    attach_rust_sources_digest(inputs, result.rust_sources_sha256.clone());
+    if let Some(ref ext) = result.extracted_lean {
+        inputs.extracted_lean_sha256 = Some(sha256_bytes(ext.as_bytes()));
+    }
+    if let Some(ref model) = result.model_lean {
+        inputs.model_lean_sha256 = Some(sha256_bytes(model.as_bytes()));
+    }
 }
 
 pub(super) fn collect_lightweight_compat_injection_diags(
@@ -232,31 +262,14 @@ pub(super) fn finalize_lightweight_lean(
     result: ExtractionResult,
 ) -> VerifyReport {
     let Some(lean_out) = result.lean_output else {
-        stages.lean = StageOutcome::not_run();
-        return build_report_from_parts(ReportParts {
-            cfg: ctx.cfg,
-            crate_name: crate_name.to_string(),
-            passed: false,
-            inputs: ctx.inputs,
-            cache: ctx.cache_report,
+        return missing_lean_output_report(
+            ctx,
+            crate_name,
+            required_theorems.len(),
+            extract_code,
             stages,
-            theorems: Vec::new(),
-            counterexamples: Vec::new(),
-            errors: vec!["lean process did not run".to_string()],
-            structured_diagnostics: Vec::new(),
-            extract_exit_code: extract_code,
-            lean_exit_code: None,
-            diagnostics: String::new(),
-            doctor: ctx.doctor,
-            runtime: ctx.runtime_inspection.report,
-            baseline_audit: ctx.baseline_audit,
-            comparator: None,
-            coverage: None,
-            native_clamp_audit: result.native_clamp_audit,
-            pending_obligations: Vec::new(),
-            required_theorems: required_theorems.len(),
-            started: ctx.started,
-        });
+            result.native_clamp_audit,
+        );
     };
 
     let combined = lean_out.combined();
@@ -276,36 +289,22 @@ pub(super) fn finalize_lightweight_lean(
     }
     let counterexamples = extract_counterexamples(&combined);
     let mut structured = Vec::new();
-    let mut static_errors = Vec::new();
-    if let Some(ref model) = result.model_lean {
-        for d in detect_forbidden_lean_constructs("Model.lean", model, DiagnosticStage::Assemble) {
-            static_errors.push(d.message.clone());
-            structured.push(d);
-        }
-    }
-    audit.errors.extend(static_errors);
+    collect_model_forbidden_diags(
+        result.model_lean.as_deref(),
+        &mut audit.errors,
+        &mut structured,
+    );
+
     let passed = audit.errors.is_empty()
         && !audit.theorems.is_empty()
         && audit.theorems.iter().all(|t| t.verified);
-
-    let thm_total = required_theorems.len().max(1);
-    if lean_code == 0 && !lean_out.timed_out && passed {
-        stages.lean = StageOutcome::passed(
-            Some(0),
-            audit.theorems.len().max(1),
-            Some("lightweight diagnostic check passed (not formally kernel-verified)".to_string()),
-        );
-    } else {
-        let diag_ok = audit.theorems.iter().filter(|t| t.verified).count();
-        let total = audit.theorems.len().max(thm_total);
-        stages.lean = StageOutcome::failed(
-            Some(lean_code),
-            total,
-            diag_ok,
-            total.saturating_sub(diag_ok).max(1),
-            None,
-        );
-    }
+    stages.lean = build_lightweight_lean_stage(
+        lean_code,
+        lean_out.timed_out,
+        passed,
+        &audit.theorems,
+        required_theorems.len(),
+    );
     stages.lean_kernel = StageOutcome::not_applicable(
         "lightweight mode is diagnostic-only and does not run comparator/kernel verification",
     );
@@ -342,6 +341,80 @@ pub(super) fn finalize_lightweight_lean(
         required_theorems: required_theorems.len(),
         started: ctx.started,
     })
+}
+
+fn missing_lean_output_report(
+    ctx: VerifyContext<'_>,
+    crate_name: &str,
+    required_theorems: usize,
+    extract_code: Option<i32>,
+    mut stages: StageBreakdown,
+    native_clamp_audit: Option<NativeClampAuditReport>,
+) -> VerifyReport {
+    stages.lean = StageOutcome::not_run();
+    build_report_from_parts(ReportParts {
+        cfg: ctx.cfg,
+        crate_name: crate_name.to_string(),
+        passed: false,
+        inputs: ctx.inputs,
+        cache: ctx.cache_report,
+        stages,
+        theorems: Vec::new(),
+        counterexamples: Vec::new(),
+        errors: vec!["lean process did not run".to_string()],
+        structured_diagnostics: Vec::new(),
+        extract_exit_code: extract_code,
+        lean_exit_code: None,
+        diagnostics: String::new(),
+        doctor: ctx.doctor,
+        runtime: ctx.runtime_inspection.report,
+        baseline_audit: ctx.baseline_audit,
+        comparator: None,
+        coverage: None,
+        native_clamp_audit,
+        pending_obligations: Vec::new(),
+        required_theorems,
+        started: ctx.started,
+    })
+}
+
+fn collect_model_forbidden_diags(
+    model_lean: Option<&str>,
+    errors: &mut Vec<String>,
+    structured: &mut Vec<StructuredDiagnostic>,
+) {
+    let Some(model) = model_lean else {
+        return;
+    };
+    for d in detect_forbidden_lean_constructs("Model.lean", model, DiagnosticStage::Assemble) {
+        errors.push(d.message.clone());
+        structured.push(d);
+    }
+}
+
+fn build_lightweight_lean_stage(
+    lean_code: i32,
+    timed_out: bool,
+    passed: bool,
+    theorems: &[TheoremReport],
+    required_len: usize,
+) -> StageOutcome {
+    if lean_code == 0 && !timed_out && passed {
+        return StageOutcome::passed(
+            Some(0),
+            theorems.len().max(1),
+            Some("lightweight diagnostic check passed (not formally kernel-verified)".to_string()),
+        );
+    }
+    let diag_ok = theorems.iter().filter(|t| t.verified).count();
+    let total = theorems.len().max(required_len.max(1));
+    StageOutcome::failed(
+        Some(lean_code),
+        total,
+        diag_ok,
+        total.saturating_sub(diag_ok).max(1),
+        None,
+    )
 }
 
 pub(super) fn load_prelude(cfg: &ResolvedVerifyConfig) -> Result<(String, String, String)> {

@@ -31,6 +31,19 @@ pub fn parse_charon_llbc_with_context(
     )
 }
 
+fn read_and_validate_llbc_json(
+    isolated_crate_dir: &Path,
+    crate_ident: &str,
+) -> Result<(PathBuf, Value)> {
+    let llbc_path = find_llbc_file(isolated_crate_dir, crate_ident)?;
+    let raw = fs::read_to_string(&llbc_path)
+        .with_context(|| format!("failed to read Charon LLBC {}", llbc_path.display()))?;
+    let parsed: Value = serde_json::from_str(&raw)
+        .with_context(|| format!("malformed Charon LLBC JSON at {}", llbc_path.display()))?;
+    validate_llbc_envelope(&parsed, crate_ident, &llbc_path)?;
+    Ok((llbc_path, parsed))
+}
+
 pub fn parse_charon_llbc_with_workspace_context(
     isolated_crate_dir: &Path,
     crate_ident: &str,
@@ -38,13 +51,7 @@ pub fn parse_charon_llbc_with_workspace_context(
     all_syn_fns: &BTreeMap<String, SynFunctionInfo>,
     derive_sites: &[DeriveSite],
 ) -> Result<LlbcParseResult> {
-    let llbc_path = find_llbc_file(isolated_crate_dir, crate_ident)?;
-    let raw = fs::read_to_string(&llbc_path)
-        .with_context(|| format!("failed to read Charon LLBC {}", llbc_path.display()))?;
-    let parsed: Value = serde_json::from_str(&raw)
-        .with_context(|| format!("malformed Charon LLBC JSON at {}", llbc_path.display()))?;
-
-    validate_llbc_envelope(&parsed, crate_ident, &llbc_path)?;
+    let (llbc_path, parsed) = read_and_validate_llbc_json(isolated_crate_dir, crate_ident)?;
     let translated = parsed
         .get("translated")
         .context("LLBC missing `translated` object")?;
@@ -567,6 +574,25 @@ pub(super) fn parse_raw_local_decl(
     }))
 }
 
+fn parse_llbc_ident_elem(ident_arr: &[Value], idx: usize) -> Result<(String, bool)> {
+    let ident = ident_arr
+        .first()
+        .and_then(Value::as_str)
+        .with_context(|| format!("LLBC fun_decl[{idx}] malformed `Ident` element"))?;
+    let is_closure = ident.contains("closure") || ident == "{closure}";
+    Ok((ident.to_string(), is_closure))
+}
+
+fn parse_llbc_impl_elem(impl_obj: &Value, idx: usize) -> Result<LlbcImplKind> {
+    if let Some(trait_impl_id) = impl_obj.get("Trait").and_then(Value::as_u64) {
+        return Ok(LlbcImplKind::Trait(trait_impl_id as usize));
+    }
+    if impl_obj.get("Ty").is_some() {
+        return Ok(LlbcImplKind::Inherent);
+    }
+    bail!("LLBC fun_decl[{idx}] contains unsupported `Impl` variant: {impl_obj}")
+}
+
 pub(super) fn extract_llbc_name_parts(
     elems: &[Value],
     idx: usize,
@@ -576,22 +602,11 @@ pub(super) fn extract_llbc_name_parts(
     let mut has_closure_segment = false;
     for elem in elems {
         if let Some(ident_arr) = elem.get("Ident").and_then(Value::as_array) {
-            let ident = ident_arr
-                .first()
-                .and_then(Value::as_str)
-                .with_context(|| format!("LLBC fun_decl[{idx}] malformed `Ident` element"))?;
-            if ident.contains("closure") || ident == "{closure}" {
-                has_closure_segment = true;
-            }
-            parts.push(ident.to_string());
+            let (ident, is_closure) = parse_llbc_ident_elem(ident_arr, idx)?;
+            has_closure_segment |= is_closure;
+            parts.push(ident);
         } else if let Some(impl_obj) = elem.get("Impl") {
-            if let Some(trait_impl_id) = impl_obj.get("Trait").and_then(Value::as_u64) {
-                impl_kind = LlbcImplKind::Trait(trait_impl_id as usize);
-            } else if impl_obj.get("Ty").is_some() {
-                impl_kind = LlbcImplKind::Inherent;
-            } else {
-                bail!("LLBC fun_decl[{idx}] contains unsupported `Impl` variant: {impl_obj}");
-            }
+            impl_kind = parse_llbc_impl_elem(impl_obj, idx)?;
         } else {
             bail!(
                 "LLBC fun_decl[{idx}] contains unsupported path element in `item_meta.name`: {elem}"

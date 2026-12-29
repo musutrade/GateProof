@@ -576,20 +576,8 @@ pub(super) fn locate_offline_packages(
 
     for entry in manifest_entries {
         seen_names.insert(entry.name.clone());
-        match find_package_dir_candidate(bundle_root, &entry.name, entry.explicit_dir.as_deref()) {
-            Some(dir) => {
-                if let Some(pkg) = inspect_package_dir(
-                    &dir,
-                    &entry.name,
-                    &entry.config_file,
-                    &entry.manifest_file,
-                    entry.inherited,
-                ) {
-                    found.push(pkg);
-                } else {
-                    missing.push(entry.name.clone());
-                }
-            }
+        match resolve_manifest_package(bundle_root, entry) {
+            Some(pkg) => found.push(pkg),
             None => missing.push(entry.name.clone()),
         }
     }
@@ -598,16 +586,8 @@ pub(super) fn locate_offline_packages(
         if seen_names.contains(req) {
             continue;
         }
-        match find_package_dir_candidate(bundle_root, req, None) {
-            Some(dir) => {
-                let cfg = infer_lake_config_file(&dir);
-                if let Some(pkg) = inspect_package_dir(&dir, req, cfg, "lake-manifest.json", false)
-                {
-                    found.push(pkg);
-                } else {
-                    missing.push(req.clone());
-                }
-            }
+        match resolve_extra_package(bundle_root, req) {
+            Some(pkg) => found.push(pkg),
             None => missing.push(req.clone()),
         }
     }
@@ -615,6 +595,26 @@ pub(super) fn locate_offline_packages(
     missing.sort();
     missing.dedup();
     (found, missing)
+}
+
+fn resolve_manifest_package(
+    bundle_root: &Path,
+    entry: &ManifestPkgEntry,
+) -> Option<DiscoveredPackageDir> {
+    let dir = find_package_dir_candidate(bundle_root, &entry.name, entry.explicit_dir.as_deref())?;
+    inspect_package_dir(
+        &dir,
+        &entry.name,
+        &entry.config_file,
+        &entry.manifest_file,
+        entry.inherited,
+    )
+}
+
+fn resolve_extra_package(bundle_root: &Path, name: &str) -> Option<DiscoveredPackageDir> {
+    let dir = find_package_dir_candidate(bundle_root, name, None)?;
+    let cfg = infer_lake_config_file(&dir);
+    inspect_package_dir(&dir, name, cfg, "lake-manifest.json", false)
 }
 
 pub(super) fn find_package_dir_candidate(

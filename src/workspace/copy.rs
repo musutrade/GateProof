@@ -43,11 +43,7 @@ pub(super) fn copy_closure_into_dest(
         WorkspacePrepError::resolution(None, msg.clone(), msg)
     })?;
     for pkg in pkgs {
-        let dst = if pkg.rel_dir.is_empty() {
-            ws_dest.to_path_buf()
-        } else {
-            ws_dest.join(&pkg.rel_dir)
-        };
+        let dst = pkg_isolated_dir(ws_dest, &pkg.rel_dir);
         let extra = extra_files_by_dir.get(&pkg.crate_dir);
         copy_crate_dir_safe(
             &pkg.crate_dir,
@@ -58,35 +54,59 @@ pub(super) fn copy_closure_into_dest(
         )?;
     }
     if located.is_workspace {
-        let mut member_rels: Vec<String> = pkgs
-            .iter()
-            .filter(|p| !p.rel_dir.is_empty())
-            .map(|p| p.rel_dir.clone())
-            .collect();
-        member_rels.sort();
-        member_rels.dedup();
-        let kept_names: BTreeSet<String> = pkgs.iter().map(|p| p.name.clone()).collect();
-        let no_default_names: BTreeSet<String> = pkgs
-            .iter()
-            .filter(|p| !p.resolved_features.iter().any(|f| f == "default"))
-            .map(|p| p.name.clone())
-            .collect();
-        write_pruned_workspace_root_toml(
-            located,
-            &member_rels,
-            &kept_names,
-            &no_default_names,
-            ws_dest,
-        )?;
-        for optional in ["Cargo.lock", "rust-toolchain.toml", "rust-toolchain"] {
-            let src = located.ws_root.join(optional);
-            if fs::symlink_metadata(&src).is_ok() {
-                let safe_src = validate_existing_file_inside(&src, &located.ws_root, optional)?;
-                fs::copy(&safe_src, ws_dest.join(optional)).map_err(|e| {
-                    let msg = format!("failed to copy workspace file {optional}: {e}");
-                    WorkspacePrepError::resolution(Some(optional.to_string()), msg.clone(), msg)
-                })?;
-            }
+        copy_workspace_root_files(located, pkgs, ws_dest)?;
+    }
+    Ok(())
+}
+
+fn pkg_isolated_dir(ws_dest: &Path, rel_dir: &str) -> PathBuf {
+    if rel_dir.is_empty() {
+        ws_dest.to_path_buf()
+    } else {
+        ws_dest.join(rel_dir)
+    }
+}
+
+fn copy_workspace_root_files(
+    located: &LocatedWorkspace,
+    pkgs: &[MetadataPackage],
+    ws_dest: &Path,
+) -> Result<(), WorkspacePrepError> {
+    let mut member_rels: Vec<String> = pkgs
+        .iter()
+        .filter(|p| !p.rel_dir.is_empty())
+        .map(|p| p.rel_dir.clone())
+        .collect();
+    member_rels.sort();
+    member_rels.dedup();
+    let kept_names: BTreeSet<String> = pkgs.iter().map(|p| p.name.clone()).collect();
+    let no_default_names: BTreeSet<String> = pkgs
+        .iter()
+        .filter(|p| !p.resolved_features.iter().any(|f| f == "default"))
+        .map(|p| p.name.clone())
+        .collect();
+    write_pruned_workspace_root_toml(
+        located,
+        &member_rels,
+        &kept_names,
+        &no_default_names,
+        ws_dest,
+    )?;
+    copy_optional_workspace_root_files(&located.ws_root, ws_dest)
+}
+
+fn copy_optional_workspace_root_files(
+    ws_root: &Path,
+    ws_dest: &Path,
+) -> Result<(), WorkspacePrepError> {
+    for optional in ["Cargo.lock", "rust-toolchain.toml", "rust-toolchain"] {
+        let src = ws_root.join(optional);
+        if fs::symlink_metadata(&src).is_ok() {
+            let safe_src = validate_existing_file_inside(&src, ws_root, optional)?;
+            fs::copy(&safe_src, ws_dest.join(optional)).map_err(|e| {
+                let msg = format!("failed to copy workspace file {optional}: {e}");
+                WorkspacePrepError::resolution(Some(optional.to_string()), msg.clone(), msg)
+            })?;
         }
     }
     Ok(())
@@ -172,11 +192,7 @@ pub(super) fn build_package_copies(
     let extract_set: BTreeSet<&str> = extract_dep_ids.iter().map(String::as_str).collect();
     let mut out = Vec::with_capacity(pkgs.len());
     for pkg in pkgs {
-        let isolated_dir = if pkg.rel_dir.is_empty() {
-            ws_dest.to_path_buf()
-        } else {
-            ws_dest.join(&pkg.rel_dir)
-        };
+        let isolated_dir = pkg_isolated_dir(ws_dest, &pkg.rel_dir);
         let has_default_feature = pkg.resolved_features.iter().any(|f| f == "default");
         out.push(WorkspacePackageCopy {
             package_id: pkg.id.clone(),
@@ -211,27 +227,31 @@ pub(super) fn apply_isolated_feature_activation(
     let _ = opts;
 
     for pkg in pkgs {
-        let iso_dir = if pkg.rel_dir.is_empty() {
-            ws_dest.to_path_buf()
-        } else {
-            ws_dest.join(&pkg.rel_dir)
-        };
-        let iso_manifest = iso_dir.join("Cargo.toml");
-        let mut parsed = read_toml_file(&iso_manifest)?;
-        let changed = rewrite_package_features_and_deps(&mut parsed, pkg, &by_name, ws_deps)?;
-        if changed {
-            let rendered = toml::to_string_pretty(&parsed).map_err(|e| {
-                let msg = format!(
-                    "failed to serialize isolated manifest for `{}`: {e}",
-                    pkg.name
-                );
-                WorkspacePrepError::resolution(Some(pkg.name.clone()), msg.clone(), msg)
-            })?;
-            fs::write(&iso_manifest, rendered).map_err(|e| {
-                let msg = format!("failed to write isolated manifest for `{}`: {e}", pkg.name);
-                WorkspacePrepError::resolution(Some(pkg.name.clone()), msg.clone(), msg)
-            })?;
-        }
+        rewrite_single_isolated_manifest(pkg, ws_dest, &by_name, ws_deps)?;
+    }
+    Ok(())
+}
+
+fn rewrite_single_isolated_manifest(
+    pkg: &MetadataPackage,
+    ws_dest: &Path,
+    by_name: &BTreeMap<&str, &MetadataPackage>,
+    ws_deps: Option<&toml::map::Map<String, toml::Value>>,
+) -> Result<(), WorkspacePrepError> {
+    let iso_manifest = pkg_isolated_dir(ws_dest, &pkg.rel_dir).join("Cargo.toml");
+    let mut parsed = read_toml_file(&iso_manifest)?;
+    if rewrite_package_features_and_deps(&mut parsed, pkg, by_name, ws_deps)? {
+        let rendered = toml::to_string_pretty(&parsed).map_err(|e| {
+            let msg = format!(
+                "failed to serialize isolated manifest for `{}`: {e}",
+                pkg.name
+            );
+            WorkspacePrepError::resolution(Some(pkg.name.clone()), msg.clone(), msg)
+        })?;
+        fs::write(&iso_manifest, rendered).map_err(|e| {
+            let msg = format!("failed to write isolated manifest for `{}`: {e}", pkg.name);
+            WorkspacePrepError::resolution(Some(pkg.name.clone()), msg.clone(), msg)
+        })?;
     }
     Ok(())
 }
@@ -284,6 +304,14 @@ pub(super) fn rewrite_features_table(
     let Some(tbl) = feats_tbl.as_table_mut() else {
         return false;
     };
+    normalize_features_entries(tbl, has_default, non_default_feats)
+}
+
+fn normalize_features_entries(
+    tbl: &mut toml::map::Map<String, toml::Value>,
+    has_default: bool,
+    non_default_feats: &[String],
+) -> bool {
     let before = tbl.clone();
     for (k, v) in tbl.iter_mut() {
         if k != "default" {
@@ -318,24 +346,13 @@ pub(super) fn rewrite_dep_table_features(
     let mut changed = false;
     let mut remove_keys = Vec::new();
     for (dep_key, dep_val) in tbl.iter_mut() {
-        let target_name = resolve_dep_real_pkg_name(dep_key, dep_val, ws_deps)?;
-        let Some(dep_tbl) = dep_val.as_table_mut() else {
-            continue;
-        };
-        if dep_tbl.get("optional").and_then(toml::Value::as_bool) == Some(true) {
-            if active_dep_enables.contains(dep_key) && by_name.contains_key(target_name.as_str()) {
-                dep_tbl.insert("optional".to_string(), toml::Value::Boolean(false));
-                changed = true;
-            } else {
+        match rewrite_single_dep_entry(dep_key, dep_val, active_dep_enables, by_name, ws_deps)? {
+            DepRewriteOutcome::Remove => {
                 remove_keys.push(dep_key.clone());
                 changed = true;
-                continue;
             }
-        }
-        if let Some(dep_pkg) = by_name.get(target_name.as_str()) {
-            if apply_dep_resolved_features(dep_tbl, dep_pkg) {
-                changed = true;
-            }
+            DepRewriteOutcome::Changed => changed = true,
+            DepRewriteOutcome::Unchanged => {}
         }
     }
     for key in remove_keys {
@@ -344,11 +361,67 @@ pub(super) fn rewrite_dep_table_features(
     Ok(changed)
 }
 
+enum DepRewriteOutcome {
+    Unchanged,
+    Changed,
+    Remove,
+}
+
+fn rewrite_single_dep_entry(
+    dep_key: &str,
+    dep_val: &mut toml::Value,
+    active_dep_enables: &BTreeSet<String>,
+    by_name: &BTreeMap<&str, &MetadataPackage>,
+    ws_deps: Option<&toml::map::Map<String, toml::Value>>,
+) -> Result<DepRewriteOutcome, WorkspacePrepError> {
+    let target_name = resolve_dep_real_pkg_name(dep_key, dep_val, ws_deps)?;
+    let Some(dep_tbl) = dep_val.as_table_mut() else {
+        return Ok(DepRewriteOutcome::Unchanged);
+    };
+    let mut changed = match rewrite_optional_dep_flag(
+        dep_tbl,
+        dep_key,
+        &target_name,
+        active_dep_enables,
+        by_name,
+    ) {
+        Some(c) => c,
+        None => return Ok(DepRewriteOutcome::Remove),
+    };
+    if let Some(dep_pkg) = by_name.get(target_name.as_str()) {
+        if apply_dep_resolved_features(dep_tbl, dep_pkg) {
+            changed = true;
+        }
+    }
+    Ok(if changed {
+        DepRewriteOutcome::Changed
+    } else {
+        DepRewriteOutcome::Unchanged
+    })
+}
+
+fn rewrite_optional_dep_flag(
+    dep_tbl: &mut toml::map::Map<String, toml::Value>,
+    dep_key: &str,
+    target_name: &str,
+    active_dep_enables: &BTreeSet<String>,
+    by_name: &BTreeMap<&str, &MetadataPackage>,
+) -> Option<bool> {
+    if dep_tbl.get("optional").and_then(toml::Value::as_bool) != Some(true) {
+        return Some(false);
+    }
+    if active_dep_enables.contains(dep_key) && by_name.contains_key(target_name) {
+        dep_tbl.insert("optional".to_string(), toml::Value::Boolean(false));
+        Some(true)
+    } else {
+        None
+    }
+}
+
 pub(super) fn apply_dep_resolved_features(
     dep_tbl: &mut toml::map::Map<String, toml::Value>,
     dep_pkg: &MetadataPackage,
 ) -> bool {
-    let mut changed = false;
     let dep_has_default = dep_pkg.resolved_features.iter().any(|f| f == "default");
     let dep_non_default: Vec<toml::Value> = dep_pkg
         .resolved_features
@@ -357,27 +430,42 @@ pub(super) fn apply_dep_resolved_features(
         .cloned()
         .map(toml::Value::String)
         .collect();
+    let c1 = sync_dep_default_features_flag(dep_tbl, dep_has_default);
+    let c2 = sync_dep_features_list(dep_tbl, dep_has_default, dep_non_default);
+    c1 || c2
+}
+
+fn sync_dep_default_features_flag(
+    dep_tbl: &mut toml::map::Map<String, toml::Value>,
+    dep_has_default: bool,
+) -> bool {
     let is_ws = dep_tbl.get("workspace").and_then(toml::Value::as_bool) == Some(true);
-    if !dep_has_default && !is_ws {
-        let df = toml::Value::Boolean(false);
-        if dep_tbl.remove("default_features").is_some() {
-            changed = true;
-        }
-        if dep_tbl.get("default-features") != Some(&df) {
-            dep_tbl.insert("default-features".to_string(), df);
-            changed = true;
-        }
+    if dep_has_default || is_ws {
+        return false;
     }
+    let mut changed = dep_tbl.remove("default_features").is_some();
+    let df = toml::Value::Boolean(false);
+    if dep_tbl.get("default-features") != Some(&df) {
+        dep_tbl.insert("default-features".to_string(), df);
+        changed = true;
+    }
+    changed
+}
+
+fn sync_dep_features_list(
+    dep_tbl: &mut toml::map::Map<String, toml::Value>,
+    dep_has_default: bool,
+    dep_non_default: Vec<toml::Value>,
+) -> bool {
     if !dep_non_default.is_empty() {
         let arr = toml::Value::Array(dep_non_default);
         if dep_tbl.get("features") != Some(&arr) {
             dep_tbl.insert("features".to_string(), arr);
-            changed = true;
+            return true;
         }
-    } else if !dep_has_default && dep_tbl.remove("features").is_some() {
-        changed = true;
+        return false;
     }
-    changed
+    !dep_has_default && dep_tbl.remove("features").is_some()
 }
 
 pub(super) fn collect_closure_digests(
@@ -404,11 +492,7 @@ pub(super) fn verify_extra_files_present_in_digest(
     let Some(extra_files) = extra_files_by_dir.get(&pkg.crate_dir) else {
         return Ok(());
     };
-    let iso_dir = if pkg.rel_dir.is_empty() {
-        ws_dest.to_path_buf()
-    } else {
-        ws_dest.join(&pkg.rel_dir)
-    };
+    let iso_dir = pkg_isolated_dir(ws_dest, &pkg.rel_dir);
     for orig_file in extra_files {
         let Ok(rel_in_crate) = orig_file.strip_prefix(&pkg.crate_dir) else {
             continue;
@@ -449,51 +533,67 @@ pub(super) fn collect_all_regular_files_under(
             );
             WorkspacePrepError::resolution(Some(cur.display().to_string()), msg.clone(), msg)
         })?;
-        let path = entry.path();
-        let meta = fs::symlink_metadata(&path).map_err(|e| {
-            let msg = format!(
-                "failed to inspect {} for closure digest: {e}",
-                path.display()
-            );
-            WorkspacePrepError::resolution(Some(path.display().to_string()), msg.clone(), msg)
-        })?;
-        if meta.file_type().is_symlink() {
-            let msg = format!(
-                "unexpected symlink `{}` inside isolated extraction workspace",
-                path.display()
-            );
-            return Err(WorkspacePrepError::escape(path.display().to_string(), msg));
-        }
-        if meta.file_type().is_dir() {
-            collect_all_regular_files_under(root, &path, out)?;
-        } else if meta.file_type().is_file() {
-            let bytes = fs::read(&path).map_err(|e| {
-                let msg = format!(
-                    "failed to read isolated workspace input {} for closure digest: {e}",
-                    path.display()
-                );
-                WorkspacePrepError::resolution(Some(path.display().to_string()), msg.clone(), msg)
-            })?;
-            let rel = strict_rel_slash(root, &path)?;
-            if out.insert(rel.clone(), sha256_bytes(&bytes)).is_some() {
-                let msg = format!("duplicate normalized file key `{rel}` in isolated workspace");
-                return Err(WorkspacePrepError::resolution(
-                    Some(path.display().to_string()),
-                    msg.clone(),
-                    msg,
-                ));
-            }
-        } else {
-            let msg = format!(
-                "unsupported non-regular file `{}` inside isolated extraction workspace",
-                path.display()
-            );
-            return Err(WorkspacePrepError::resolution(
-                Some(path.display().to_string()),
-                msg.clone(),
-                msg,
-            ));
-        }
+        visit_digest_entry(root, &entry.path(), out)?;
+    }
+    Ok(())
+}
+
+fn visit_digest_entry(
+    root: &Path,
+    path: &Path,
+    out: &mut BTreeMap<String, String>,
+) -> Result<(), WorkspacePrepError> {
+    let meta = fs::symlink_metadata(path).map_err(|e| {
+        let msg = format!(
+            "failed to inspect {} for closure digest: {e}",
+            path.display()
+        );
+        WorkspacePrepError::resolution(Some(path.display().to_string()), msg.clone(), msg)
+    })?;
+    if meta.file_type().is_symlink() {
+        let msg = format!(
+            "unexpected symlink `{}` inside isolated extraction workspace",
+            path.display()
+        );
+        return Err(WorkspacePrepError::escape(path.display().to_string(), msg));
+    }
+    if meta.file_type().is_dir() {
+        return collect_all_regular_files_under(root, path, out);
+    }
+    if meta.file_type().is_file() {
+        return record_regular_file_digest(root, path, out);
+    }
+    let msg = format!(
+        "unsupported non-regular file `{}` inside isolated extraction workspace",
+        path.display()
+    );
+    Err(WorkspacePrepError::resolution(
+        Some(path.display().to_string()),
+        msg.clone(),
+        msg,
+    ))
+}
+
+fn record_regular_file_digest(
+    root: &Path,
+    path: &Path,
+    out: &mut BTreeMap<String, String>,
+) -> Result<(), WorkspacePrepError> {
+    let bytes = fs::read(path).map_err(|e| {
+        let msg = format!(
+            "failed to read isolated workspace input {} for closure digest: {e}",
+            path.display()
+        );
+        WorkspacePrepError::resolution(Some(path.display().to_string()), msg.clone(), msg)
+    })?;
+    let rel = strict_rel_slash(root, path)?;
+    if out.insert(rel.clone(), sha256_bytes(&bytes)).is_some() {
+        let msg = format!("duplicate normalized file key `{rel}` in isolated workspace");
+        return Err(WorkspacePrepError::resolution(
+            Some(path.display().to_string()),
+            msg.clone(),
+            msg,
+        ));
     }
     Ok(())
 }

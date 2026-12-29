@@ -75,26 +75,33 @@ pub(super) fn extract_mod_path_attr_values(
         conditional: Vec::new(),
     };
     for attr in attrs {
-        match classify_mod_path_attr(attr.path()) {
-            ModPathAttrKind::Path => {
-                out.unconditional
-                    .push(parse_path_meta_str(&attr.meta, label)?);
-            }
-            ModPathAttrKind::CfgAttr => {
-                extract_cfg_attr_meta(&attr.meta, label, 0, &mut out.conditional)?;
-            }
-            ModPathAttrKind::Ambiguous(path_str) => {
-                return Err(WorkspacePrepError::escape(
-                    label,
-                    format!(
-                        "unsupported multi-segment or qualified path/cfg_attr attribute `#[{path_str}]` on `{label}`"
-                    ),
-                ));
-            }
-            ModPathAttrKind::Other => {}
-        }
+        extract_single_mod_path_attr(attr, label, &mut out)?;
     }
     Ok(out)
+}
+
+fn extract_single_mod_path_attr(
+    attr: &syn::Attribute,
+    label: &str,
+    out: &mut ModPathAttrs,
+) -> Result<(), WorkspacePrepError> {
+    match classify_mod_path_attr(attr.path()) {
+        ModPathAttrKind::Path => {
+            out.unconditional
+                .push(parse_path_meta_str(&attr.meta, label)?);
+            Ok(())
+        }
+        ModPathAttrKind::CfgAttr => {
+            extract_cfg_attr_meta(&attr.meta, label, 0, &mut out.conditional)
+        }
+        ModPathAttrKind::Ambiguous(path_str) => Err(WorkspacePrepError::escape(
+            label,
+            format!(
+                "unsupported multi-segment or qualified path/cfg_attr attribute `#[{path_str}]` on `{label}`"
+            ),
+        )),
+        ModPathAttrKind::Other => Ok(()),
+    }
 }
 
 pub(super) fn extract_cfg_attr_meta(
@@ -109,15 +116,25 @@ pub(super) fn extract_cfg_attr_meta(
             format!("nested `#[cfg_attr]` depth limit exceeded on `{label}`"),
         ));
     }
+    let items = parse_cfg_attr_items(meta, label)?;
+    for inner in items.iter().skip(1) {
+        extract_cfg_attr_inner_meta(inner, label, depth, out)?;
+    }
+    Ok(())
+}
+
+fn parse_cfg_attr_items(
+    meta: &syn::Meta,
+    label: &str,
+) -> Result<syn::punctuated::Punctuated<syn::Meta, syn::Token![,]>, WorkspacePrepError> {
     let syn::Meta::List(list) = meta else {
         return Err(WorkspacePrepError::escape(
             label,
             format!("malformed `#[cfg_attr]` attribute on `{label}`"),
         ));
     };
-    use syn::punctuated::Punctuated;
     let items = list
-        .parse_args_with(Punctuated::<syn::Meta, syn::Token![,]>::parse_terminated)
+        .parse_args_with(syn::punctuated::Punctuated::<syn::Meta, syn::Token![,]>::parse_terminated)
         .map_err(|e| {
             WorkspacePrepError::escape(
                 label,
@@ -130,26 +147,29 @@ pub(super) fn extract_cfg_attr_meta(
             format!("empty `#[cfg_attr()]` attribute on `{label}`"),
         ));
     }
-    for inner in items.iter().skip(1) {
-        match classify_mod_path_attr(inner.path()) {
-            ModPathAttrKind::Path => {
-                out.push(parse_path_meta_str(inner, label)?);
-            }
-            ModPathAttrKind::CfgAttr => {
-                extract_cfg_attr_meta(inner, label, depth + 1, out)?;
-            }
-            ModPathAttrKind::Ambiguous(path_str) => {
-                return Err(WorkspacePrepError::escape(
-                    label,
-                    format!(
-                        "unsupported multi-segment or qualified path/cfg_attr attribute `{path_str}` inside `#[cfg_attr]` on `{label}`"
-                    ),
-                ));
-            }
-            ModPathAttrKind::Other => {}
+    Ok(items)
+}
+
+fn extract_cfg_attr_inner_meta(
+    inner: &syn::Meta,
+    label: &str,
+    depth: usize,
+    out: &mut Vec<String>,
+) -> Result<(), WorkspacePrepError> {
+    match classify_mod_path_attr(inner.path()) {
+        ModPathAttrKind::Path => {
+            out.push(parse_path_meta_str(inner, label)?);
+            Ok(())
         }
+        ModPathAttrKind::CfgAttr => extract_cfg_attr_meta(inner, label, depth + 1, out),
+        ModPathAttrKind::Ambiguous(path_str) => Err(WorkspacePrepError::escape(
+            label,
+            format!(
+                "unsupported multi-segment or qualified path/cfg_attr attribute `{path_str}` inside `#[cfg_attr]` on `{label}`"
+            ),
+        )),
+        ModPathAttrKind::Other => Ok(()),
     }
-    Ok(())
 }
 
 pub(super) fn parse_path_meta_str(
@@ -182,18 +202,26 @@ pub(super) fn precheck_dir_tree_symlinks(
             let msg = format!("failed to read entry in {}: {e}", dir.display());
             WorkspacePrepError::resolution(Some(dir.display().to_string()), msg.clone(), msg)
         })?;
-        let name = entry.file_name();
-        let name_str = name.to_string_lossy();
-        let path = entry.path();
-        let ft = entry.file_type().map_err(|e| {
-            let msg = format!("failed to stat {}: {e}", path.display());
-            WorkspacePrepError::resolution(Some(path.display().to_string()), msg.clone(), msg)
-        })?;
-        if ft.is_symlink() {
-            validate_symlink_stays_inside(&path, ws_root, &path.display().to_string())?;
-        } else if ft.is_dir() && !should_skip_dir(&name_str, &path) {
-            precheck_dir_tree_symlinks(&path, ws_root)?;
-        }
+        precheck_dir_entry_symlink(&entry, ws_root)?;
+    }
+    Ok(())
+}
+
+fn precheck_dir_entry_symlink(
+    entry: &fs::DirEntry,
+    ws_root: &Path,
+) -> Result<(), WorkspacePrepError> {
+    let name = entry.file_name();
+    let name_str = name.to_string_lossy();
+    let path = entry.path();
+    let ft = entry.file_type().map_err(|e| {
+        let msg = format!("failed to stat {}: {e}", path.display());
+        WorkspacePrepError::resolution(Some(path.display().to_string()), msg.clone(), msg)
+    })?;
+    if ft.is_symlink() {
+        validate_symlink_stays_inside(&path, ws_root, &path.display().to_string())?;
+    } else if ft.is_dir() && !should_skip_dir(&name_str, &path) {
+        precheck_dir_tree_symlinks(&path, ws_root)?;
     }
     Ok(())
 }

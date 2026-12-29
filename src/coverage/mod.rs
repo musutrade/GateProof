@@ -109,6 +109,19 @@ impl DeriveSite {
         self.target_type_path.matches("::").count() <= 1 && base == self.target_type_short
     }
 
+    fn derived_traits_contain_short(&self, short: &str, trait_base: &str) -> bool {
+        if self.derived_traits.contains(short) || self.derived_traits.contains(trait_base) {
+            return true;
+        }
+        // rustc synthesizes `core::marker::StructuralPartialEq` alongside `#[derive(PartialEq)]`
+        if short == "StructuralPartialEq" && self.derived_traits.contains("PartialEq") {
+            return true;
+        }
+        self.derived_traits
+            .iter()
+            .any(|dt| dt.rsplit("::").next() == Some(short))
+    }
+
     pub fn matches_derived_trait(&self, trait_full_path: &str) -> bool {
         let (trait_base, trait_args) = split_top_level_generics(trait_full_path.trim());
         let trait_base = trait_base.trim();
@@ -123,16 +136,7 @@ impl DeriveSite {
             return false;
         }
         let short = trait_base.rsplit("::").next().unwrap_or(trait_base);
-        if self.derived_traits.contains(short) || self.derived_traits.contains(trait_base) {
-            return true;
-        }
-        // rustc synthesizes `core::marker::StructuralPartialEq` alongside `#[derive(PartialEq)]`
-        if short == "StructuralPartialEq" && self.derived_traits.contains("PartialEq") {
-            return true;
-        }
-        self.derived_traits
-            .iter()
-            .any(|dt| dt.rsplit("::").next() == Some(short))
+        self.derived_traits_contain_short(short, trait_base)
     }
 }
 
@@ -330,6 +334,8 @@ mod llbc;
 pub use llbc::*;
 mod lean_const;
 pub use lean_const::*;
+mod type_match;
+use type_match::*;
 mod evaluate;
 pub use evaluate::*;
 mod clamp;

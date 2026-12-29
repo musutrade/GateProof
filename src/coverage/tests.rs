@@ -3047,3 +3047,449 @@ fn raw_ident_attrs_cfg_path_and_mod_names_are_normalized() {
         .all_fns
         .contains_key("crate_raw_ident::policy::hidden"));
 }
+
+#[test]
+fn resolve_inherent_llbc_path_and_match_by_exact_span_cover_all_branches() {
+    let mut syn_fns = BTreeMap::new();
+    let mk_syn = |path: &str, col: usize| SynFunctionInfo {
+        path: path.to_string(),
+        rel_file: "src/lib.rs".to_string(),
+        fn_name: "eval".to_string(),
+        is_inherent_impl: true,
+        is_trait_impl: false,
+        self_type: Some("A".to_string()),
+        trait_path: None,
+        line: 10,
+        col,
+        is_public: true,
+        cfg_attrs: Vec::new(),
+    };
+    syn_fns.insert("demo::A::eval".into(), mk_syn("demo::A::eval", 4));
+
+    let mk_raw = |rel_file: Option<&str>, line: Option<usize>, col: Option<usize>| RawLlbcDecl {
+        decl_index: 0,
+        path_parts: vec!["demo".into(), "eval".into()],
+        impl_kind: LlbcImplKind::Inherent,
+        has_closure_segment: false,
+        method_name: "eval".into(),
+        rel_file: rel_file.map(str::to_string),
+        line,
+        col,
+        callee_indices: BTreeSet::new(),
+    };
+
+    assert!(resolve_inherent_llbc_path(&mk_raw(None, Some(10), Some(4)), &syn_fns).is_err());
+    assert!(
+        resolve_inherent_llbc_path(&mk_raw(Some("src/lib.rs"), None, Some(4)), &syn_fns).is_err()
+    );
+    assert_eq!(
+        resolve_inherent_llbc_path(&mk_raw(Some("src/lib.rs"), Some(10), Some(4)), &syn_fns)
+            .unwrap(),
+        "demo::A::eval"
+    );
+    assert!(
+        resolve_inherent_llbc_path(&mk_raw(Some("src/lib.rs"), Some(99), Some(4)), &syn_fns)
+            .is_err()
+    );
+
+    // Two methods on the same line: disambiguated by column, or ambiguous when columns overlap.
+    syn_fns.insert("demo::B::eval".into(), mk_syn("demo::B::eval", 40));
+    assert_eq!(
+        resolve_inherent_llbc_path(&mk_raw(Some("src/lib.rs"), Some(10), Some(38)), &syn_fns)
+            .unwrap(),
+        "demo::B::eval"
+    );
+    assert!(
+        resolve_inherent_llbc_path(&mk_raw(Some("src/lib.rs"), Some(10), None), &syn_fns).is_err()
+    );
+
+    // match_non_trait_lean_const & match_by_exact_span
+    let llbc = LlbcFunctionInfo {
+        path: "demo::A::eval".into(),
+        rel_file: Some("src/lib.rs".into()),
+        line: Some(10),
+        col: Some(4),
+        trait_path: None,
+        self_type_path: None,
+        synthetic_trait_impl: false,
+        direct_callees: BTreeSet::new(),
+    };
+    assert_eq!(
+        match_non_trait_lean_const("demo::A::eval", &llbc, &[]).unwrap(),
+        Some("demo.A.eval".into())
+    );
+    let d1 = ExtractedLeanDecl {
+        module_name: "Demo".into(),
+        lean_fqn: "demo.custom.eval".into(),
+        source_file: Some("src/lib.rs".into()),
+        source_line: Some(10),
+        source_col: Some(4),
+        rust_doc_path: None,
+    };
+    let d2 = ExtractedLeanDecl {
+        module_name: "Demo".into(),
+        lean_fqn: "demo.other.eval".into(),
+        source_file: Some("src/lib.rs".into()),
+        source_line: Some(10),
+        source_col: Some(4),
+        rust_doc_path: None,
+    };
+    assert_eq!(
+        match_non_trait_lean_const("demo::A::eval", &llbc, std::slice::from_ref(&d1)).unwrap(),
+        Some("demo.custom.eval".into())
+    );
+    assert!(match_by_exact_span(&llbc, "demo::A::eval", &[d1, d2]).is_err());
+    let no_span = LlbcFunctionInfo {
+        rel_file: None,
+        line: None,
+        ..llbc
+    };
+    assert_eq!(
+        match_by_exact_span(&no_span, "demo::A::eval", &[]).unwrap(),
+        None
+    );
+}
+
+#[test]
+fn find_llbc_file_handles_preferred_single_empty_missing_and_ambiguous() {
+    let dir = tempdir().unwrap();
+    assert!(find_llbc_file(dir.path(), "demo").is_err());
+
+    let llbc_dir = dir.path().join("proofs/lean/llbc");
+    fs::create_dir_all(&llbc_dir).unwrap();
+    assert!(find_llbc_file(dir.path(), "demo").is_err());
+
+    let other = llbc_dir.join("alt.llbc");
+    fs::write(&other, "{}").unwrap();
+    assert_eq!(find_llbc_file(dir.path(), "demo").unwrap(), other);
+
+    let second = llbc_dir.join("alt2.llbc");
+    fs::write(&second, "{}").unwrap();
+    assert!(find_llbc_file(dir.path(), "demo").is_err());
+
+    let preferred = llbc_dir.join("demo.llbc");
+    fs::write(&preferred, "{}").unwrap();
+    assert_eq!(find_llbc_file(dir.path(), "demo").unwrap(), preferred);
+}
+
+#[test]
+fn format_syn_types_generics_globs_and_derive_trait_matching() {
+    let cases = [
+        ("Foo", "Foo"),
+        ("&Foo", "&Foo"),
+        ("&mut Foo", "&mut Foo"),
+        ("[u8]", "[u8]"),
+        ("[u8; 4]", "[u8; _]"),
+        ("(u8, i32)", "(u8, i32)"),
+        ("*const u8", "*const u8"),
+        ("*mut u8", "*mut u8"),
+        ("(Foo)", "Foo"),
+        ("fn() -> u8", "<unsupported_self_ty>"),
+    ];
+    for (src, expected) in cases {
+        let ty: syn::Type = syn::parse_str(src).unwrap();
+        assert_eq!(format_syn_type(&ty), expected, "src={src}");
+    }
+
+    let tr_path: syn::Path = syn::parse_str("my::Trait<'a, u32, 4, Output = bool>").unwrap();
+    assert_eq!(
+        format_syn_trait_path(&tr_path),
+        "my::Trait<u32, _, Output=bool>"
+    );
+
+    assert!(simple_glob_match("src/**", "src"));
+    assert!(simple_glob_match("src/**", "src/a/b.rs"));
+    assert!(!simple_glob_match("src/**", "tests/a.rs"));
+    assert!(simple_glob_match("src/*", "src/a.rs"));
+    assert!(!simple_glob_match("src/*", "src/a/b.rs"));
+    assert!(!simple_glob_match("src/*", "other/a.rs"));
+    assert!(simple_glob_match("src/lib.rs", "src/lib.rs"));
+    assert!(!simple_glob_match("src/lib.rs", "src/main.rs"));
+
+    // DeriveSite::matches_derived_trait
+    let site = DeriveSite {
+        rel_file: "src/lib.rs".into(),
+        start_line: 1,
+        start_col: 0,
+        end_line: 1,
+        end_col: 30,
+        target_type_path: "demo::Point".into(),
+        target_type_short: "Point".into(),
+        derived_traits: BTreeSet::from(["PartialEq".into(), "core::fmt::Debug".into()]),
+    };
+    assert!(site.matches_derived_trait("core::cmp::PartialEq<demo::Point>"));
+    assert!(!site.matches_derived_trait("core::cmp::PartialEq<demo::Other>"));
+    assert!(site.matches_derived_trait("core::marker::StructuralPartialEq"));
+    assert!(site.matches_derived_trait("core::fmt::Debug"));
+    assert!(!site.matches_derived_trait("demo::CustomTrait"));
+
+    // rust_types_compatible & split_top_level_commas
+    assert!(rust_types_compatible("&mut [u8]", "&mut [u8]"));
+    assert!(!rust_types_compatible("&u8", "&mut u8"));
+    assert!(!rust_types_compatible("u8", "&u8"));
+    assert!(rust_types_compatible(
+        "(Point, [u8])",
+        "(demo::Point, [u8])"
+    ));
+    assert_eq!(
+        split_top_level_commas("A<B, (C, [D; 2])>, E,"),
+        vec!["A<B, (C, [D; 2])>", "E"]
+    );
+}
+
+#[test]
+fn resolve_crate_entries_custom_mod_dir_and_submodule_errors() {
+    let dir = tempdir().unwrap();
+    let crate_dir = dir.path().join("crate_a");
+    fs::create_dir_all(crate_dir.join("src/nested")).unwrap();
+    fs::write(
+        crate_dir.join("Cargo.toml"),
+        "[package]\nname = \"crate_a\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    // Missing lib.rs and main.rs fails closed.
+    assert!(resolve_crate_entry_files(&crate_dir).is_err());
+
+    // main.rs fallback works when no lib.rs exists.
+    fs::write(crate_dir.join("src/main.rs"), "fn main() {}\n").unwrap();
+    assert_eq!(
+        resolve_crate_entry_files(&crate_dir).unwrap(),
+        vec![crate_dir.join("src/main.rs")]
+    );
+
+    // Explicit [lib] path works.
+    fs::write(crate_dir.join("src/custom_lib.rs"), "pub fn f() {}\n").unwrap();
+    fs::write(
+        crate_dir.join("Cargo.toml"),
+        "[package]\nname = \"crate_a\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[lib]\npath = \"src/custom_lib.rs\"\n",
+    )
+    .unwrap();
+    assert_eq!(
+        resolve_crate_entry_files(&crate_dir).unwrap(),
+        vec![crate_dir.join("src/custom_lib.rs")]
+    );
+
+    // resolve_custom_mod_dir: relative inside crate, absolute error, escape error.
+    let ok_dir = resolve_custom_mod_dir(&crate_dir, &crate_dir.join("src"), "m", "nested").unwrap();
+    assert!(ok_dir.ends_with("src/nested"));
+    assert!(resolve_custom_mod_dir(&crate_dir, &crate_dir.join("src"), "m", "/etc").is_err());
+    fs::write(dir.path().join("outside.rs"), "pub fn bad() {}\n").unwrap();
+    assert!(
+        resolve_custom_mod_dir(&crate_dir, &crate_dir.join("src"), "m", "../../outside.rs")
+            .is_err()
+    );
+
+    // resolve_submodule_file: foo/mod.rs, missing mod, absolute path, escape path, missing custom path.
+    fs::write(crate_dir.join("src/nested/mod.rs"), "pub fn n() {}\n").unwrap();
+    let scope = SynModDirScope {
+        attr_base: &crate_dir.join("src"),
+        inline_child_base: &crate_dir.join("src"),
+    };
+    let (resolved, is_mod) = resolve_submodule_file(
+        &crate_dir,
+        &crate_dir.join("src/lib.rs"),
+        scope,
+        "nested",
+        &[],
+        &ActiveCfgFilter::default(),
+    )
+    .unwrap();
+    assert!(is_mod && resolved.ends_with("src/nested/mod.rs"));
+    assert!(resolve_submodule_file(
+        &crate_dir,
+        &crate_dir.join("src/lib.rs"),
+        scope,
+        "missing_mod",
+        &[],
+        &ActiveCfgFilter::default(),
+    )
+    .is_err());
+
+    let parse_attrs = |src: &str| -> Vec<Attribute> {
+        let item: ItemMod = syn::parse_str(src).unwrap();
+        item.attrs
+    };
+    assert!(resolve_submodule_file(
+        &crate_dir,
+        &crate_dir.join("src/lib.rs"),
+        scope,
+        "m",
+        &parse_attrs("#[path = \"/tmp/nope.rs\"] mod m;"),
+        &ActiveCfgFilter::default(),
+    )
+    .is_err());
+    assert!(resolve_submodule_file(
+        &crate_dir,
+        &crate_dir.join("src/lib.rs"),
+        scope,
+        "m",
+        &parse_attrs("#[path = \"../../outside.rs\"] mod m;"),
+        &ActiveCfgFilter::default(),
+    )
+    .is_err());
+    assert!(resolve_submodule_file(
+        &crate_dir,
+        &crate_dir.join("src/lib.rs"),
+        scope,
+        "m",
+        &parse_attrs("#[path = \"does_not_exist.rs\"] mod m;"),
+        &ActiveCfgFilter::default(),
+    )
+    .is_err());
+
+    // Inline mod with #[path = "nested"] + nested cfg_attr path check
+    let inline_attrs = parse_attrs("#[cfg_attr(all(), cfg_attr(any(), path = \"x.rs\"), cfg_attr(all(), path = \"nested/mod.rs\"))] mod m;");
+    let filter = ActiveCfgFilter::default();
+    assert_eq!(
+        extract_active_path_attr(&inline_attrs, &filter, "m").unwrap(),
+        Some("nested/mod.rs".to_string())
+    );
+    let ambig_inner = parse_attrs("#[cfg_attr(all(), foo::path = \"x.rs\")] mod m;");
+    assert!(extract_active_path_attr(&ambig_inner, &filter, "m").is_err());
+}
+
+#[test]
+fn extract_llbc_name_parts_and_closure_helper_and_clamp_decl_detection() {
+    let closure_elems = vec![
+        serde_json::json!({"Ident": ["demo", 0]}),
+        serde_json::json!({"Ident": ["{closure}", 0]}),
+        serde_json::json!({"Impl": {"Ty": 0}}),
+    ];
+    let (parts, kind, is_closure) = extract_llbc_name_parts(&closure_elems, 0).unwrap();
+    assert_eq!(parts, vec!["demo", "{closure}"]);
+    assert_eq!(kind, LlbcImplKind::Inherent);
+    assert!(is_closure);
+
+    assert!(extract_llbc_name_parts(&[], 0).is_err());
+    assert!(extract_llbc_name_parts(&[serde_json::json!({"Impl": {"Other": 1}})], 0).is_err());
+    assert!(extract_llbc_name_parts(&[serde_json::json!({"Unknown": 1})], 0).is_err());
+
+    // classify_compiler_or_derive_helper_impl: closure skip & non-standard trait None
+    let closure_raw = RawLlbcDecl {
+        decl_index: 0,
+        path_parts: vec!["demo".into(), "{closure}".into()],
+        impl_kind: LlbcImplKind::Trait(0),
+        has_closure_segment: true,
+        method_name: "call_once".into(),
+        rel_file: Some("src/lib.rs".into()),
+        line: Some(5),
+        col: Some(2),
+        callee_indices: BTreeSet::new(),
+    };
+    let skipped = classify_compiler_or_derive_helper_impl(
+        &closure_raw,
+        Some("core::ops::function::FnOnce"),
+        Some("demo::Clo"),
+        &[],
+    )
+    .unwrap();
+    assert_eq!(skipped.reason, "compiler_closure");
+    assert!(classify_compiler_or_derive_helper_impl(
+        &closure_raw,
+        Some("demo::BizTrait"),
+        Some("demo::Clo"),
+        &[],
+    )
+    .is_none());
+
+    // is_clamp_fun_decl via TraitImpl and TraitDefault
+    let mut trait_decls_meta = BTreeMap::new();
+    trait_decls_meta.insert(
+        7,
+        LlbcTraitDeclMeta {
+            full_path: "core::cmp::Ord".into(),
+            method_names_by_index: BTreeMap::from([(2, "clamp".into())]),
+        },
+    );
+    let ctx = ClampLlbcCtx {
+        file_table: BTreeMap::new(),
+        ty_dedup: BTreeMap::new(),
+        trait_ref_dedup: BTreeMap::new(),
+        type_decls: BTreeMap::new(),
+        trait_decls_meta,
+        trait_impls_meta: BTreeMap::new(),
+        fun_decls: &[],
+        global_decls: &[],
+        trait_decls: &[],
+        trait_impls: &[],
+    };
+    let via_ti = serde_json::json!({
+        "item_meta": {"name": [{"Ident": ["core", 0]}, {"Ident": ["other", 0]}]},
+        "src": {"TraitImpl": {"trait_ref": {"id": 7}, "item_id": 2}}
+    });
+    assert!(is_clamp_fun_decl(&via_ti, &ctx));
+    let via_td = serde_json::json!({
+        "item_meta": {"name": [{"Ident": ["core", 0]}, {"Ident": ["other", 0]}]},
+        "src": {"TraitDefault": {"trait_ref": {"id": 7}, "item_id": 2}}
+    });
+    assert!(is_clamp_fun_decl(&via_td, &ctx));
+    let non_clamp = serde_json::json!({
+        "item_meta": {"name": [{"Ident": ["core", 0]}, {"Ident": ["other", 0]}]},
+        "src": {"TopLevelItem": null}
+    });
+    assert!(!is_clamp_fun_decl(&non_clamp, &ctx));
+}
+
+#[test]
+fn clamp_verify_signature_src_and_trait_impl_reject_invalid_shapes() {
+    let trait_impls = vec![
+        serde_json::json!({
+            "item_meta": {"is_local": true, "name": [{"Ident": ["demo", 0]}]}
+        }),
+        serde_json::json!({
+            "item_meta": {"is_local": false, "name": [{"Ident": ["other", 0]}]}
+        }),
+        serde_json::json!({
+            "item_meta": {"is_local": false, "name": [{"Ident": ["core", 0]}, {"Ident": ["cmp", 0]}, {"Ident": ["impls", 0]}]},
+            "is_negative": false,
+            "is_unsafe": false,
+            "generics": {"regions": [], "types": [], "const_generics": [], "trait_clauses": [], "trait_type_constraints": []},
+            "impl_trait": {"id": 99, "generics": {"regions": [], "types": [{"Scalar": "I64"}], "const_generics": [], "trait_refs": []}}
+        }),
+    ];
+    let ctx = ClampLlbcCtx {
+        file_table: BTreeMap::new(),
+        ty_dedup: BTreeMap::new(),
+        trait_ref_dedup: BTreeMap::new(),
+        type_decls: BTreeMap::new(),
+        trait_decls_meta: BTreeMap::new(),
+        trait_impls_meta: BTreeMap::new(),
+        fun_decls: &[],
+        global_decls: &[],
+        trait_decls: &[],
+        trait_impls: &trait_impls,
+    };
+
+    // Signature checks: arity != 3, unsupported scalar, mismatched input, mismatched output.
+    let bad_arity = serde_json::json!({
+        "signature": {"is_unsafe": false, "is_variadic": false, "inputs": [{"Scalar": "I64"}], "output": {"Scalar": "I64"}}
+    });
+    assert!(verify_clamp_fun_signature(&bad_arity, "c", "clamp", &ctx).is_err());
+
+    let bad_scalar = serde_json::json!({
+        "signature": {"is_unsafe": false, "is_variadic": false, "inputs": [{"Scalar": "U8"}, {"Scalar": "U8"}, {"Scalar": "U8"}], "output": {"Scalar": "U8"}}
+    });
+    assert!(verify_clamp_fun_signature(&bad_scalar, "c", "clamp", &ctx).is_err());
+
+    let bad_inp = serde_json::json!({
+        "signature": {"is_unsafe": false, "is_variadic": false, "inputs": [{"Scalar": "I64"}, {"Scalar": "U32"}, {"Scalar": "I64"}], "output": {"Scalar": "I64"}}
+    });
+    assert!(verify_clamp_fun_signature(&bad_inp, "c", "clamp", &ctx).is_err());
+
+    let bad_out = serde_json::json!({
+        "signature": {"is_unsafe": false, "is_variadic": false, "inputs": [{"Scalar": "I64"}, {"Scalar": "I64"}, {"Scalar": "I64"}], "output": {"Scalar": "U32"}}
+    });
+    assert!(verify_clamp_fun_signature(&bad_out, "c", "clamp", &ctx).is_err());
+
+    // Src checks: TraitDefault, non-TraitImpl, reuses_default: true.
+    let td_src = serde_json::json!({"src": {"TraitDefault": {}}});
+    assert!(verify_clamp_fun_src(&td_src, "i64", "c", "clamp", &ctx).is_err());
+    let reuse_src = serde_json::json!({"src": {"TraitImpl": {"reuses_default": true}}});
+    assert!(verify_clamp_fun_src(&reuse_src, "i64", "c", "clamp", &ctx).is_err());
+
+    // TraitImpl checks: local impl, wrong name, wrong impl_trait.id, unknown impl_id.
+    assert!(verify_clamp_trait_impl(0, 1, 0, 0, "i64", "c", &ctx).is_err());
+    assert!(verify_clamp_trait_impl(1, 1, 0, 0, "i64", "c", &ctx).is_err());
+    assert!(verify_clamp_trait_impl(2, 1, 0, 0, "i64", "c", &ctx).is_err());
+    assert!(verify_clamp_trait_impl(99, 1, 0, 0, "i64", "c", &ctx).is_err());
+}

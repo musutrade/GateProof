@@ -343,14 +343,27 @@ pub(super) fn collect_comparator_errors(
     }
     for line in combined.lines() {
         let trimmed = line.trim();
-        if trimmed.starts_with("error:")
-            || trimmed.contains("statement do not match")
-            || trimmed.contains("not found in environment")
-            || trimmed.contains("unpermitted axiom")
-        {
+        if is_comparator_error_line(trimmed) {
             errors.push(trimmed.to_string());
         }
     }
+    append_kernel_verdict_errors(lean_ok, nanoda_ok, solution_okay, &mut errors);
+    errors
+}
+
+fn is_comparator_error_line(trimmed: &str) -> bool {
+    trimmed.starts_with("error:")
+        || trimmed.contains("statement do not match")
+        || trimmed.contains("not found in environment")
+        || trimmed.contains("unpermitted axiom")
+}
+
+fn append_kernel_verdict_errors(
+    lean_ok: bool,
+    nanoda_ok: Option<bool>,
+    solution_okay: bool,
+    errors: &mut Vec<String>,
+) {
     if !lean_ok {
         errors.push("Lean default kernel did not confirm acceptance of solution".to_string());
     }
@@ -362,7 +375,6 @@ pub(super) fn collect_comparator_errors(
     if !solution_okay {
         errors.push("lake comparator did not emit `Your solution is okay!`".to_string());
     }
-    errors
 }
 
 pub(super) fn lookup_printed(

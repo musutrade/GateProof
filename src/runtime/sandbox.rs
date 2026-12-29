@@ -424,27 +424,33 @@ pub(super) fn run_lean_stdin_probe(
     cmd.arg("--stdin")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    for (k, v) in env_map {
-        cmd.env(k, v);
-    }
+        .stderr(Stdio::piped())
+        .envs(env_map);
     let mut child = cmd
         .spawn()
         .with_context(|| format!("failed to spawn `{}`", lean.display()))?;
-    if let Some(mut stdin) = child.stdin.take() {
-        stdin.write_all(snippet.as_bytes())?;
-    }
+    write_child_stdin(&mut child, snippet.as_bytes())?;
     let out = child.wait_with_output()?;
     let code = out.status.code().unwrap_or(-1);
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    let combined = match (stdout.trim(), stderr.trim()) {
+    Ok((code, combine_probe_output(&out.stdout, &out.stderr)))
+}
+
+fn write_child_stdin(child: &mut std::process::Child, bytes: &[u8]) -> Result<()> {
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin.write_all(bytes)?;
+    }
+    Ok(())
+}
+
+fn combine_probe_output(stdout: &[u8], stderr: &[u8]) -> String {
+    let stdout_s = String::from_utf8_lossy(stdout);
+    let stderr_s = String::from_utf8_lossy(stderr);
+    match (stdout_s.trim(), stderr_s.trim()) {
         ("", "") => String::new(),
         (a, "") => a.to_string(),
         ("", b) => b.to_string(),
         (a, b) => format!("{a}\n{b}"),
-    };
-    Ok((code, combined))
+    }
 }
 
 pub(super) fn merge_probe_into_errors(
@@ -592,9 +598,7 @@ pub(super) fn run_bwrap_with_stdin(
         .stderr(Stdio::piped())
         .spawn()
         .with_context(|| format!("failed to spawn `{}`", bwrap.display()))?;
-    if let Some(mut stdin) = child.stdin.take() {
-        stdin.write_all(input)?;
-    }
+    write_child_stdin(&mut child, input)?;
     let out = child.wait_with_output()?;
     Ok(CommandOutput {
         exit_code: out.status.code().unwrap_or(-1),

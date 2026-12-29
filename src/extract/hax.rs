@@ -16,18 +16,10 @@ pub(super) fn record_cross_crate_fqns(
     Ok(())
 }
 
-pub(super) fn audit_native_clamp_if_enabled(
-    isolated: &IsolatedWorkspace,
-    crate_ns: &str,
-    cfg: &ResolvedVerifyConfig,
-) -> (
-    Option<NativeClampAuditReport>,
-    Option<String>,
-    Vec<StructuredDiagnostic>,
-) {
-    if !cfg.runtime.native_clamp_adapter {
-        return (None, None, Vec::new());
-    }
+fn collect_model_crate_entries<'a>(
+    isolated: &'a IsolatedWorkspace,
+    crate_ns: &'a str,
+) -> Vec<(&'a str, &'a Path, &'a str)> {
     let mut model_crates: Vec<(&str, &Path, &str)> = isolated
         .extract_deps
         .iter()
@@ -44,37 +36,54 @@ pub(super) fn audit_native_clamp_if_enabled(
         isolated.crate_dir.as_path(),
         crate_ns,
     ));
+    model_crates
+}
+
+fn format_clamp_rejection_msg(audit: &NativeClampAuditReport) -> String {
+    if audit.rejected_calls.is_empty() {
+        "restricted `native_clamp_adapter` enabled, but Charon LLBC found zero verified static i64/u32 `core::cmp::Ord::clamp` call sites across merged model crates".to_string()
+    } else {
+        format!(
+            "restricted `native_clamp_adapter` LLBC verification rejected disallowed clamp usage: {}",
+            audit.rejected_calls.join("; ")
+        )
+    }
+}
+
+fn build_clamp_assembly_diag(msg: &str) -> StructuredDiagnostic {
+    StructuredDiagnostic {
+        stage: DiagnosticStage::Assemble,
+        category: RootCauseCategory::AssemblyError,
+        message: msg.to_string(),
+        span: None,
+        exit_code: None,
+        symbol: Some("core::cmp::Ord::clamp".to_string()),
+    }
+}
+
+pub(super) fn audit_native_clamp_if_enabled(
+    isolated: &IsolatedWorkspace,
+    crate_ns: &str,
+    cfg: &ResolvedVerifyConfig,
+) -> (
+    Option<NativeClampAuditReport>,
+    Option<String>,
+    Vec<StructuredDiagnostic>,
+) {
+    if !cfg.runtime.native_clamp_adapter {
+        return (None, None, Vec::new());
+    }
+    let model_crates = collect_model_crate_entries(isolated, crate_ns);
     match verify_llbc_native_clamp_calls_for_crates(&model_crates) {
         Ok(audit) if audit.llbc_verified => (Some(audit), None, Vec::new()),
         Ok(audit) => {
-            let msg = if audit.rejected_calls.is_empty() {
-                "restricted `native_clamp_adapter` enabled, but Charon LLBC found zero verified static i64/u32 `core::cmp::Ord::clamp` call sites across merged model crates".to_string()
-            } else {
-                format!(
-                    "restricted `native_clamp_adapter` LLBC verification rejected disallowed clamp usage: {}",
-                    audit.rejected_calls.join("; ")
-                )
-            };
-            let diag = StructuredDiagnostic {
-                stage: DiagnosticStage::Assemble,
-                category: RootCauseCategory::AssemblyError,
-                message: msg.clone(),
-                span: None,
-                exit_code: None,
-                symbol: Some("core::cmp::Ord::clamp".to_string()),
-            };
+            let msg = format_clamp_rejection_msg(&audit);
+            let diag = build_clamp_assembly_diag(&msg);
             (Some(audit), Some(msg), vec![diag])
         }
         Err(err) => {
             let msg = format!("restricted `native_clamp_adapter` LLBC verification failed: {err}");
-            let diag = StructuredDiagnostic {
-                stage: DiagnosticStage::Assemble,
-                category: RootCauseCategory::AssemblyError,
-                message: msg.clone(),
-                span: None,
-                exit_code: None,
-                symbol: Some("core::cmp::Ord::clamp".to_string()),
-            };
+            let diag = build_clamp_assembly_diag(&msg);
             (None, Some(msg), vec![diag])
         }
     }
@@ -86,30 +95,39 @@ pub fn collect_rust_sources_sha256(crate_dir: &Path) -> BTreeMap<String, String>
     map
 }
 
+fn is_ignored_rs_dir(name_str: &str, path: &Path) -> bool {
+    let is_proofs_lean =
+        name_str == "lean" && path.parent().and_then(|p| p.file_name()) == Some("proofs".as_ref());
+    matches!(name_str, "target" | ".git" | "node_modules") || is_proofs_lean
+}
+
+fn record_rs_file_sha256(root: &Path, path: &Path, out: &mut BTreeMap<String, String>) {
+    if path.extension().and_then(|e| e.to_str()) != Some("rs") {
+        return;
+    }
+    if let Ok(bytes) = fs::read(path) {
+        let rel = path
+            .strip_prefix(root)
+            .unwrap_or(path)
+            .to_string_lossy()
+            .replace('\\', "/");
+        out.insert(rel, sha256_bytes(&bytes));
+    }
+}
+
 pub(super) fn collect_rs_files_rec(root: &Path, cur: &Path, out: &mut BTreeMap<String, String>) {
     let Ok(entries) = fs::read_dir(cur) else {
         return;
     };
     for entry in entries.flatten() {
         let path = entry.path();
-        let name = entry.file_name();
-        let name_str = name.to_string_lossy();
         if path.is_dir() {
-            let is_proofs_lean = name_str == "lean"
-                && path.parent().and_then(|p| p.file_name()) == Some("proofs".as_ref());
-            if matches!(name_str.as_ref(), "target" | ".git" | "node_modules") || is_proofs_lean {
-                continue;
+            let name = entry.file_name();
+            if !is_ignored_rs_dir(&name.to_string_lossy(), &path) {
+                collect_rs_files_rec(root, &path, out);
             }
-            collect_rs_files_rec(root, &path, out);
-        } else if path.extension().and_then(|e| e.to_str()) == Some("rs") {
-            if let Ok(bytes) = fs::read(&path) {
-                let rel = path
-                    .strip_prefix(root)
-                    .unwrap_or(&path)
-                    .to_string_lossy()
-                    .replace('\\', "/");
-                out.insert(rel, sha256_bytes(&bytes));
-            }
+        } else {
+            record_rs_file_sha256(root, &path, out);
         }
     }
 }
@@ -130,6 +148,105 @@ pub fn run_extraction_and_lean(
     run_extraction_and_lean_with_cache(isolated, cfg, toolchain, runtime_inspection, sources, None)
 }
 
+fn extraction_result_without_lean(extracted: HaxExtractOnly) -> ExtractionResult {
+    ExtractionResult {
+        extract_output: extracted.extract_output,
+        lean_output: None,
+        crate_namespace: extracted.crate_namespace,
+        extracted_lean: None,
+        external_imports: Vec::new(),
+        extracted_decls: Vec::new(),
+        model_lean: None,
+        assembly_error: extracted.assembly_error,
+        external_def_diagnostics: extracted.external_def_diagnostics,
+        rust_sources_sha256: extracted.rust_sources_sha256,
+        native_clamp_audit: extracted.native_clamp_audit,
+        cache_report: extracted.cache_report,
+        cache_integrity_error: extracted.cache_integrity_error,
+    }
+}
+
+fn select_compat_adapter(
+    cfg: &ResolvedVerifyConfig,
+    runtime_inspection: &RuntimeBundleInspection,
+    extracted: &HaxExtractOnly,
+) -> Option<&'static str> {
+    let verified = extracted
+        .native_clamp_audit
+        .as_ref()
+        .is_some_and(|a| a.llbc_verified);
+    if cfg.runtime.native_clamp_adapter
+        && runtime_inspection.report.native_clamp_adapter_enabled
+        && verified
+    {
+        Some(NATIVE_CLAMP_ADAPTER_LEAN)
+    } else {
+        None
+    }
+}
+
+fn build_verify_lean_source(model: &str, spec_texts: &[String]) -> String {
+    let mut parts = vec![model.trim_end().to_string()];
+    for spec in spec_texts {
+        let trimmed = spec.trim();
+        if !trimmed.is_empty() {
+            parts.push(trimmed.to_string());
+        }
+    }
+    format!("{}\n", parts.join("\n\n"))
+}
+
+fn run_lean_in_aeneas_sandbox(
+    isolated: &IsolatedCrate,
+    cfg: &ResolvedVerifyConfig,
+    toolchain: &ResolvedToolchain,
+    runtime_inspection: &RuntimeBundleInspection,
+    lean: &Path,
+) -> Result<CommandOutput> {
+    let bwrap = toolchain
+        .bwrap
+        .as_deref()
+        .context("`bwrap` executable required to mount frozen `aeneas_core` runtime read-only")?;
+    let rt_root = runtime_inspection
+        .bundle_root
+        .as_deref()
+        .context("verified `aeneas_core` runtime bundle root missing")?;
+    let sysroot = lean_sysroot_from_bin(lean)?;
+    let spec = SandboxSpec {
+        bwrap,
+        lean_sysroot: &sysroot,
+        runtime_root: Some(rt_root),
+        runtime_lib_rel: runtime_inspection.runtime_lib_rel.as_deref(),
+        work_dir: &isolated.crate_dir,
+        extra_lean_paths: &[],
+        timeout_secs: cfg.lean_timeout_secs,
+    };
+    let lean_args = vec!["Verify.lean".to_string()];
+    run_in_readonly_runtime_sandbox(&spec, lean, &lean_args, None)
+}
+
+fn run_lean_direct(
+    isolated: &IsolatedCrate,
+    cfg: &ResolvedVerifyConfig,
+    toolchain: &ResolvedToolchain,
+    lean: &Path,
+    verify_file: &Path,
+) -> Result<CommandOutput> {
+    let mut run_env = toolchain.env.clone();
+    run_env.insert(
+        "CARGO_TARGET_DIR".to_string(),
+        isolated.target_dir.to_string_lossy().into_owned(),
+    );
+    let lean_args = vec![verify_file.to_string_lossy().into_owned()];
+    run_with_timeout(
+        lean,
+        &lean_args,
+        Some(&isolated.crate_dir),
+        &run_env,
+        cfg.lean_timeout_secs,
+    )
+}
+
 pub fn run_extraction_and_lean_with_cache(
     isolated: &IsolatedCrate,
     cfg: &ResolvedVerifyConfig,
@@ -138,46 +255,19 @@ pub fn run_extraction_and_lean_with_cache(
     sources: &LeanSourceBundle<'_>,
     cache_ctx: Option<ExtractCacheContext<'_>>,
 ) -> Result<ExtractionResult> {
-    let prelude_text = sources.prelude_text;
-    let helper_texts = sources.helper_texts;
-    let spec_texts = sources.spec_texts;
     let lean = toolchain
         .lean
         .as_deref()
         .context("`lean` executable not found")?;
     let extracted = run_hax_extraction_with_cache(isolated, cfg, toolchain, cache_ctx)?;
+    let compat_adapter = select_compat_adapter(cfg, runtime_inspection, &extracted);
     let Some(extracted_body) = extracted.extracted_lean else {
-        return Ok(ExtractionResult {
-            extract_output: extracted.extract_output,
-            lean_output: None,
-            crate_namespace: extracted.crate_namespace,
-            extracted_lean: None,
-            external_imports: Vec::new(),
-            extracted_decls: Vec::new(),
-            model_lean: None,
-            assembly_error: extracted.assembly_error,
-            external_def_diagnostics: extracted.external_def_diagnostics,
-            rust_sources_sha256: extracted.rust_sources_sha256,
-            native_clamp_audit: extracted.native_clamp_audit,
-            cache_report: extracted.cache_report,
-            cache_integrity_error: extracted.cache_integrity_error,
-        });
+        return Ok(extraction_result_without_lean(extracted));
     };
 
-    let helper_refs: Vec<&str> = helper_texts.iter().map(String::as_str).collect();
-    let compat_adapter = if cfg.runtime.native_clamp_adapter
-        && runtime_inspection.report.native_clamp_adapter_enabled
-        && extracted
-            .native_clamp_audit
-            .as_ref()
-            .is_some_and(|a| a.llbc_verified)
-    {
-        Some(NATIVE_CLAMP_ADAPTER_LEAN)
-    } else {
-        None
-    };
+    let helper_refs: Vec<&str> = sources.helper_texts.iter().map(String::as_str).collect();
     let model = assemble_model_lean_with_adapter(
-        prelude_text,
+        sources.prelude_text,
         &extracted.crate_namespace,
         &extracted_body,
         &extracted.external_imports,
@@ -185,52 +275,14 @@ pub fn run_extraction_and_lean_with_cache(
         &helper_refs,
         compat_adapter,
     );
-    let mut parts = vec![model.trim_end().to_string()];
-    for spec in spec_texts {
-        let trimmed = spec.trim();
-        if !trimmed.is_empty() {
-            parts.push(trimmed.to_string());
-        }
-    }
-    let combined = format!("{}\n", parts.join("\n\n"));
-
+    let combined = build_verify_lean_source(&model, sources.spec_texts);
     let verify_file = isolated.crate_dir.join("Verify.lean");
     fs::write(&verify_file, &combined)?;
 
     let lean_output = if cfg.runtime.profile == RuntimeProfile::AeneasCore {
-        let bwrap = toolchain.bwrap.as_deref().context(
-            "`bwrap` executable required to mount frozen `aeneas_core` runtime read-only",
-        )?;
-        let rt_root = runtime_inspection
-            .bundle_root
-            .as_deref()
-            .context("verified `aeneas_core` runtime bundle root missing")?;
-        let sysroot = lean_sysroot_from_bin(lean)?;
-        let spec = SandboxSpec {
-            bwrap,
-            lean_sysroot: &sysroot,
-            runtime_root: Some(rt_root),
-            runtime_lib_rel: runtime_inspection.runtime_lib_rel.as_deref(),
-            work_dir: &isolated.crate_dir,
-            extra_lean_paths: &[],
-            timeout_secs: cfg.lean_timeout_secs,
-        };
-        let lean_args = vec!["Verify.lean".to_string()];
-        run_in_readonly_runtime_sandbox(&spec, lean, &lean_args, None)?
+        run_lean_in_aeneas_sandbox(isolated, cfg, toolchain, runtime_inspection, lean)?
     } else {
-        let mut run_env = toolchain.env.clone();
-        run_env.insert(
-            "CARGO_TARGET_DIR".to_string(),
-            isolated.target_dir.to_string_lossy().into_owned(),
-        );
-        let lean_args = vec![verify_file.to_string_lossy().into_owned()];
-        run_with_timeout(
-            lean,
-            &lean_args,
-            Some(&isolated.crate_dir),
-            &run_env,
-            cfg.lean_timeout_secs,
-        )?
+        run_lean_direct(isolated, cfg, toolchain, lean, &verify_file)?
     };
 
     Ok(ExtractionResult {
@@ -503,25 +555,43 @@ pub(super) fn resolve_unique_extraction_dir(lean_root: &Path) -> Result<(String,
                 lean_root.display()
             )
         })?;
-        let path = entry.path();
-        let meta = fs::metadata(&path)
-            .with_context(|| format!("failed to stat extraction entry {}", path.display()))?;
-        if !meta.is_dir() {
-            continue;
-        }
-        let name = entry.file_name().to_string_lossy().into_owned();
-        if name == "Extraction" && dir_has_non_template_lean(&path)? {
-            candidates.push((String::new(), path));
-            continue;
-        }
-        let ext = path.join("Extraction");
-        if let Some(ext_meta) = path_metadata_optional(&ext)? {
-            if ext_meta.is_dir() && dir_has_non_template_lean(&ext)? {
-                candidates.push((name, ext));
-            }
+        if let Some(cand) = inspect_extraction_candidate(&entry)? {
+            candidates.push(cand);
         }
     }
     candidates.sort_by(|a, b| a.1.cmp(&b.1));
+    select_unique_extraction_candidate(lean_root, candidates)
+}
+
+fn inspect_extraction_candidate(entry: &fs::DirEntry) -> Result<Option<(String, PathBuf)>> {
+    let path = entry.path();
+    let meta = fs::metadata(&path)
+        .with_context(|| format!("failed to stat extraction entry {}", path.display()))?;
+    if !meta.is_dir() {
+        return Ok(None);
+    }
+    let name = entry.file_name().to_string_lossy().into_owned();
+    if name == "Extraction" {
+        return Ok(dir_has_non_template_lean(&path)?.then_some((String::new(), path)));
+    }
+    check_nested_extraction_dir(&path, name)
+}
+
+fn check_nested_extraction_dir(parent: &Path, name: String) -> Result<Option<(String, PathBuf)>> {
+    let ext = parent.join("Extraction");
+    let Some(ext_meta) = path_metadata_optional(&ext)? else {
+        return Ok(None);
+    };
+    if ext_meta.is_dir() && dir_has_non_template_lean(&ext)? {
+        return Ok(Some((name, ext)));
+    }
+    Ok(None)
+}
+
+fn select_unique_extraction_candidate(
+    lean_root: &Path,
+    mut candidates: Vec<(String, PathBuf)>,
+) -> Result<(String, PathBuf)> {
     match candidates.len() {
         0 => bail!(
             "cargo-hax did not generate proofs/lean/<Crate>/Extraction/ under {}",
@@ -551,17 +621,21 @@ pub(super) fn dir_has_non_template_lean(dir: &Path) -> Result<bool> {
                 dir.display()
             )
         })?;
-        let path = entry.path();
-        let meta = fs::metadata(&path)
-            .with_context(|| format!("failed to stat extracted Lean path {}", path.display()))?;
-        if meta.is_dir() && dir_has_non_template_lean(&path)? {
-            return Ok(true);
-        }
-        if meta.is_file() && is_non_template_lean_name(&path) {
+        if entry_has_non_template_lean(&entry)? {
             return Ok(true);
         }
     }
     Ok(false)
+}
+
+fn entry_has_non_template_lean(entry: &fs::DirEntry) -> Result<bool> {
+    let path = entry.path();
+    let meta = fs::metadata(&path)
+        .with_context(|| format!("failed to stat extracted Lean path {}", path.display()))?;
+    if meta.is_dir() {
+        return dir_has_non_template_lean(&path);
+    }
+    Ok(meta.is_file() && is_non_template_lean_name(&path))
 }
 
 pub(super) fn is_non_template_lean_name(path: &Path) -> bool {

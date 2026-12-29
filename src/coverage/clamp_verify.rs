@@ -1,27 +1,11 @@
 use super::*;
 
-pub(super) fn verify_clamp_fun_signature(
-    target: &Value,
+fn verify_clamp_input_types(
+    inputs: &[Value],
     caller: &str,
     target_name: &str,
     ctx: &ClampLlbcCtx<'_>,
 ) -> std::result::Result<String, String> {
-    let sig = target
-        .get("signature")
-        .ok_or_else(|| format!("caller `{caller}` clamp `{target_name}` missing LLBC signature"))?;
-    require_bool_false(
-        sig,
-        "is_unsafe",
-        &format!("caller `{caller}` clamp `{target_name}` signature"),
-    )?;
-    require_bool_false(
-        sig,
-        "is_variadic",
-        &format!("caller `{caller}` clamp `{target_name}` signature"),
-    )?;
-    let inputs = sig.get("inputs").and_then(Value::as_array).ok_or_else(|| {
-        format!("caller `{caller}` clamp `{target_name}` missing signature inputs")
-    })?;
     if inputs.len() != 3 {
         return Err(format!(
             "caller `{caller}` clamp `{target_name}` has arity {} (expected 3)",
@@ -46,6 +30,32 @@ pub(super) fn verify_clamp_fun_signature(
             ));
         }
     }
+    Ok(scalar)
+}
+
+pub(super) fn verify_clamp_fun_signature(
+    target: &Value,
+    caller: &str,
+    target_name: &str,
+    ctx: &ClampLlbcCtx<'_>,
+) -> std::result::Result<String, String> {
+    let sig = target
+        .get("signature")
+        .ok_or_else(|| format!("caller `{caller}` clamp `{target_name}` missing LLBC signature"))?;
+    require_bool_false(
+        sig,
+        "is_unsafe",
+        &format!("caller `{caller}` clamp `{target_name}` signature"),
+    )?;
+    require_bool_false(
+        sig,
+        "is_variadic",
+        &format!("caller `{caller}` clamp `{target_name}` signature"),
+    )?;
+    let inputs = sig.get("inputs").and_then(Value::as_array).ok_or_else(|| {
+        format!("caller `{caller}` clamp `{target_name}` missing signature inputs")
+    })?;
+    let scalar = verify_clamp_input_types(inputs, caller, target_name, ctx)?;
     let out_ty = sig
         .get("output")
         .and_then(|o| format_llbc_type_value(o, &ctx.ty_dedup, &ctx.type_decls, 0));
@@ -58,29 +68,13 @@ pub(super) fn verify_clamp_fun_signature(
     Ok(scalar)
 }
 
-pub(super) fn verify_clamp_fun_src(
-    target: &Value,
+fn extract_clamp_trait_impl_ids(
+    ti: &Value,
     scalar: &str,
     caller: &str,
     target_name: &str,
     ctx: &ClampLlbcCtx<'_>,
 ) -> std::result::Result<(usize, usize, usize), String> {
-    let src = target
-        .get("src")
-        .ok_or_else(|| format!("caller `{caller}` clamp `{target_name}` missing LLBC `src`"))?;
-    if src.get("TraitDefault").is_some() {
-        return Err(format!(
-            "caller `{caller}` invokes default/custom Ord::clamp `{target_name}` (`TraitDefault` forbidden)"
-        ));
-    }
-    let ti = src.get("TraitImpl").ok_or_else(|| {
-        format!("caller `{caller}` clamp `{target_name}` is not a static `TraitImpl`")
-    })?;
-    if ti.get("reuses_default").and_then(Value::as_bool) != Some(false) {
-        return Err(format!(
-            "caller `{caller}` clamp `{target_name}` reuses trait default (only built-in i64/u32 impl permitted)"
-        ));
-    }
     let impl_ref = ti.get("impl_ref").ok_or_else(|| {
         format!("caller `{caller}` clamp `{target_name}` missing `src.TraitImpl.impl_ref`")
     })?;
@@ -111,6 +105,32 @@ pub(super) fn verify_clamp_fun_src(
         .ok_or_else(|| format!("caller `{caller}` clamp `{target_name}` missing `item_id`"))?
         as usize;
     Ok((impl_id, trait_id, item_id))
+}
+
+pub(super) fn verify_clamp_fun_src(
+    target: &Value,
+    scalar: &str,
+    caller: &str,
+    target_name: &str,
+    ctx: &ClampLlbcCtx<'_>,
+) -> std::result::Result<(usize, usize, usize), String> {
+    let src = target
+        .get("src")
+        .ok_or_else(|| format!("caller `{caller}` clamp `{target_name}` missing LLBC `src`"))?;
+    if src.get("TraitDefault").is_some() {
+        return Err(format!(
+            "caller `{caller}` invokes default/custom Ord::clamp `{target_name}` (`TraitDefault` forbidden)"
+        ));
+    }
+    let ti = src.get("TraitImpl").ok_or_else(|| {
+        format!("caller `{caller}` clamp `{target_name}` is not a static `TraitImpl`")
+    })?;
+    if ti.get("reuses_default").and_then(Value::as_bool) != Some(false) {
+        return Err(format!(
+            "caller `{caller}` clamp `{target_name}` reuses trait default (only built-in i64/u32 impl permitted)"
+        ));
+    }
+    extract_clamp_trait_impl_ids(ti, scalar, caller, target_name, ctx)
 }
 
 pub(super) fn verify_clamp_target_name_shape(
@@ -220,18 +240,11 @@ pub(super) fn verify_trait_decl_clamp_arity(
     Ok(())
 }
 
-pub(super) fn verify_clamp_trait_impl(
+fn verify_clamp_trait_impl_header(
+    ti_raw: &Value,
     impl_id: usize,
-    trait_id: usize,
-    item_id: usize,
-    tid: usize,
-    scalar: &str,
     caller: &str,
-    ctx: &ClampLlbcCtx<'_>,
 ) -> std::result::Result<(), String> {
-    let ti_raw = ctx.trait_impls.get(impl_id).ok_or_else(|| {
-        format!("caller `{caller}` references unknown trait_impl[{impl_id}] for clamp")
-    })?;
     if ti_raw
         .get("item_meta")
         .and_then(|m| m.get("is_local"))
@@ -267,7 +280,22 @@ pub(super) fn verify_clamp_trait_impl(
     require_empty_generic_params(
         ti_raw.get("generics"),
         &format!("caller `{caller}` trait_impl[{impl_id}].generics"),
-    )?;
+    )
+}
+
+pub(super) fn verify_clamp_trait_impl(
+    impl_id: usize,
+    trait_id: usize,
+    item_id: usize,
+    tid: usize,
+    scalar: &str,
+    caller: &str,
+    ctx: &ClampLlbcCtx<'_>,
+) -> std::result::Result<(), String> {
+    let ti_raw = ctx.trait_impls.get(impl_id).ok_or_else(|| {
+        format!("caller `{caller}` references unknown trait_impl[{impl_id}] for clamp")
+    })?;
+    verify_clamp_trait_impl_header(ti_raw, impl_id, caller)?;
     let impl_trait = ti_raw
         .get("impl_trait")
         .ok_or_else(|| format!("caller `{caller}` trait_impl[{impl_id}] missing `impl_trait`"))?;

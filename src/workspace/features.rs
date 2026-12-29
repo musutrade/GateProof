@@ -160,44 +160,68 @@ pub(super) fn apply_section_dep_edges(
     ctx: &FeatureGraphCtx<'_>,
     state: &mut FeaturePropagationState<'_>,
 ) -> Result<(), WorkspacePrepError> {
-    let ws_deps = ctx.ws_deps;
-    let ws_parsed = ctx.ws_parsed;
-    let pkg_id_by_name = ctx.pkg_id_by_name;
-    let manifests = ctx.manifests;
-    let visited = &mut *state.visited;
-    let feats = &mut *state.feats;
-    let queue = &mut *state.queue;
     let Some(tbl) = manifest.get(section).and_then(toml::Value::as_table) else {
         return Ok(());
     };
-    let edition_year = resolve_pkg_edition_year(manifest, ws_parsed)?;
+    let edition_year = resolve_pkg_edition_year(manifest, ctx.ws_parsed)?;
     for (dep_key, dep_val) in tbl {
-        let is_optional = dep_val.get("optional").and_then(toml::Value::as_bool) == Some(true);
-        if is_optional && !dep_enables.contains(dep_key) {
-            continue;
-        }
-        let target_name = resolve_dep_real_pkg_name(dep_key, dep_val, ws_deps)?;
-        let Some(dep_id) = pkg_id_by_name.get(&target_name) else {
-            continue;
-        };
-        let (use_default, mut edge_feats) =
-            resolve_dep_edge_features(dep_key, dep_val, ws_deps, edition_year)?;
-        if let Some(extra) = dep_reqs.get(dep_key) {
-            edge_feats.extend(extra.iter().cloned());
-        }
-        let dep_manifest = manifests.get(dep_id);
-        let entry = feats.entry(dep_id.clone()).or_default();
-        let before_len = entry.len();
-        if use_default && manifest_has_default_feature(dep_manifest) {
-            entry.insert("default".to_string());
-        }
-        entry.extend(edge_feats);
-        let is_new = visited.insert(dep_id.clone());
-        if is_new || entry.len() > before_len {
-            queue.push_back(dep_id.clone());
-        }
+        apply_single_dep_edge(
+            dep_key,
+            dep_val,
+            edition_year,
+            dep_enables,
+            dep_reqs,
+            ctx,
+            state,
+        )?;
     }
     Ok(())
+}
+
+fn apply_single_dep_edge(
+    dep_key: &str,
+    dep_val: &toml::Value,
+    edition_year: u32,
+    dep_enables: &BTreeSet<String>,
+    dep_reqs: &BTreeMap<String, BTreeSet<String>>,
+    ctx: &FeatureGraphCtx<'_>,
+    state: &mut FeaturePropagationState<'_>,
+) -> Result<(), WorkspacePrepError> {
+    let is_optional = dep_val.get("optional").and_then(toml::Value::as_bool) == Some(true);
+    if is_optional && !dep_enables.contains(dep_key) {
+        return Ok(());
+    }
+    let target_name = resolve_dep_real_pkg_name(dep_key, dep_val, ctx.ws_deps)?;
+    let Some(dep_id) = ctx.pkg_id_by_name.get(&target_name) else {
+        return Ok(());
+    };
+    let (use_default, mut edge_feats) =
+        resolve_dep_edge_features(dep_key, dep_val, ctx.ws_deps, edition_year)?;
+    if let Some(extra) = dep_reqs.get(dep_key) {
+        edge_feats.extend(extra.iter().cloned());
+    }
+    enqueue_dep_features(dep_id, use_default, edge_feats, ctx.manifests, state);
+    Ok(())
+}
+
+fn enqueue_dep_features(
+    dep_id: &str,
+    use_default: bool,
+    edge_feats: BTreeSet<String>,
+    manifests: &BTreeMap<String, toml::Value>,
+    state: &mut FeaturePropagationState<'_>,
+) {
+    let dep_manifest = manifests.get(dep_id);
+    let entry = state.feats.entry(dep_id.to_string()).or_default();
+    let before_len = entry.len();
+    if use_default && manifest_has_default_feature(dep_manifest) {
+        entry.insert("default".to_string());
+    }
+    entry.extend(edge_feats);
+    let is_new = state.visited.insert(dep_id.to_string());
+    if is_new || entry.len() > before_len {
+        state.queue.push_back(dep_id.to_string());
+    }
 }
 
 pub(super) fn resolve_pkg_edition_year(
@@ -267,26 +291,44 @@ pub(super) fn resolve_dep_edge_features(
     let is_ws = dep_val.get("workspace").and_then(toml::Value::as_bool) == Some(true);
     let member_df = get_default_features_flag(dep_val)?;
     let use_default = if is_ws {
-        let lookup = dep_val
-            .get("package")
-            .and_then(toml::Value::as_str)
-            .unwrap_or(dep_key);
-        let ws_spec = ws_deps.and_then(|m| m.get(lookup));
-        let ws_df = match ws_spec {
-            Some(spec) => get_default_features_flag(spec)?.unwrap_or(true),
-            None => true,
-        };
-        collect_str_features(ws_spec.and_then(|s| s.get("features")), &mut feats);
-        match member_df {
-            Some(true) => true,
-            Some(false) => edition_year < 2024 && ws_df,
-            None => ws_df,
-        }
+        resolve_ws_dep_default_features(
+            dep_key,
+            dep_val,
+            ws_deps,
+            edition_year,
+            member_df,
+            &mut feats,
+        )?
     } else {
         member_df.unwrap_or(true)
     };
     collect_str_features(dep_val.get("features"), &mut feats);
     Ok((use_default, feats))
+}
+
+fn resolve_ws_dep_default_features(
+    dep_key: &str,
+    dep_val: &toml::Value,
+    ws_deps: Option<&toml::map::Map<String, toml::Value>>,
+    edition_year: u32,
+    member_df: Option<bool>,
+    feats: &mut BTreeSet<String>,
+) -> Result<bool, WorkspacePrepError> {
+    let lookup = dep_val
+        .get("package")
+        .and_then(toml::Value::as_str)
+        .unwrap_or(dep_key);
+    let ws_spec = ws_deps.and_then(|m| m.get(lookup));
+    let ws_df = match ws_spec {
+        Some(spec) => get_default_features_flag(spec)?.unwrap_or(true),
+        None => true,
+    };
+    collect_str_features(ws_spec.and_then(|s| s.get("features")), feats);
+    Ok(match member_df {
+        Some(true) => true,
+        Some(false) => edition_year < 2024 && ws_df,
+        None => ws_df,
+    })
 }
 
 pub(super) fn collect_str_features(val: Option<&toml::Value>, out: &mut BTreeSet<String>) {
@@ -341,27 +383,29 @@ pub(super) fn build_feature_expand_meta(manifest: &toml::Value) -> FeatureExpand
     }
 }
 
+struct FeatureExpandState {
+    active: BTreeSet<String>,
+    dep_enables: BTreeSet<String>,
+    dep_reqs: BTreeMap<String, BTreeSet<String>>,
+    queue: VecDeque<String>,
+}
+
 pub(super) fn expand_pkg_features(
     manifest: &toml::Value,
     initial: &BTreeSet<String>,
 ) -> ExpandedFeatures {
     let feats_tbl = manifest.get("features").and_then(toml::Value::as_table);
     let meta = build_feature_expand_meta(manifest);
-    let mut active = BTreeSet::new();
-    let mut dep_enables = BTreeSet::new();
-    let mut dep_reqs: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-    let mut q = VecDeque::new();
+    let mut state = FeatureExpandState {
+        active: BTreeSet::new(),
+        dep_enables: BTreeSet::new(),
+        dep_reqs: BTreeMap::new(),
+        queue: VecDeque::new(),
+    };
     for f in initial {
-        record_feature_spec(
-            f,
-            &meta,
-            &mut active,
-            &mut dep_enables,
-            &mut dep_reqs,
-            &mut q,
-        );
+        record_feature_spec(f, &meta, &mut state);
     }
-    while let Some(cur) = q.pop_front() {
+    while let Some(cur) = state.queue.pop_front() {
         let Some(entries) = feats_tbl
             .and_then(|t| t.get(&cur))
             .and_then(toml::Value::as_array)
@@ -369,52 +413,53 @@ pub(super) fn expand_pkg_features(
             continue;
         };
         for item in entries.iter().filter_map(toml::Value::as_str) {
-            record_feature_spec(
-                item,
-                &meta,
-                &mut active,
-                &mut dep_enables,
-                &mut dep_reqs,
-                &mut q,
-            );
+            record_feature_spec(item, &meta, &mut state);
         }
     }
-    (active, dep_enables, dep_reqs)
+    (state.active, state.dep_enables, state.dep_reqs)
 }
 
-pub(super) fn record_feature_spec(
-    spec: &str,
-    meta: &FeatureExpandMeta,
-    active: &mut BTreeSet<String>,
-    dep_enables: &mut BTreeSet<String>,
-    dep_reqs: &mut BTreeMap<String, BTreeSet<String>>,
-    q: &mut VecDeque<String>,
-) {
+fn record_feature_spec(spec: &str, meta: &FeatureExpandMeta, state: &mut FeatureExpandState) {
     if let Some(dep_name) = spec.strip_prefix("dep:") {
-        dep_enables.insert(dep_name.to_string());
+        state.dep_enables.insert(dep_name.to_string());
         return;
     }
     if let Some((dep, sub, weak)) = split_dep_feature_spec(spec) {
-        dep_reqs
-            .entry(dep.to_string())
-            .or_default()
-            .insert(sub.to_string());
-        if !weak {
-            dep_enables.insert(dep.to_string());
-            let has_feature = meta.explicit_feats.contains(dep)
-                || (meta.optional_deps.contains(dep) && !meta.dep_suppressed.contains(dep));
-            if has_feature && active.insert(dep.to_string()) {
-                q.push_back(dep.to_string());
-            }
-        }
+        record_dep_feature_spec(dep, sub, weak, meta, state);
         return;
     }
     if meta.optional_deps.contains(spec) {
-        dep_enables.insert(spec.to_string());
+        state.dep_enables.insert(spec.to_string());
     }
-    if active.insert(spec.to_string()) {
-        q.push_back(spec.to_string());
+    if state.active.insert(spec.to_string()) {
+        state.queue.push_back(spec.to_string());
     }
+}
+
+fn record_dep_feature_spec(
+    dep: &str,
+    sub: &str,
+    weak: bool,
+    meta: &FeatureExpandMeta,
+    state: &mut FeatureExpandState,
+) {
+    state
+        .dep_reqs
+        .entry(dep.to_string())
+        .or_default()
+        .insert(sub.to_string());
+    if weak {
+        return;
+    }
+    state.dep_enables.insert(dep.to_string());
+    if dep_exposes_implicit_or_explicit_feature(meta, dep) && state.active.insert(dep.to_string()) {
+        state.queue.push_back(dep.to_string());
+    }
+}
+
+fn dep_exposes_implicit_or_explicit_feature(meta: &FeatureExpandMeta, dep: &str) -> bool {
+    meta.explicit_feats.contains(dep)
+        || (meta.optional_deps.contains(dep) && !meta.dep_suppressed.contains(dep))
 }
 
 pub(super) fn collect_optional_dep_keys(manifest: &toml::Value) -> BTreeSet<String> {
@@ -497,27 +542,55 @@ pub(super) fn parse_metadata_package(
         .and_then(Value::as_str)
         .unwrap_or_default()
         .to_string();
-    let source = pkg_val
-        .get("source")
-        .and_then(Value::as_str)
-        .map(str::to_string);
-    if let Some(ref src) = source {
+    reject_external_metadata_source(pkg_val, &name)?;
+
+    let (orig_manifest, crate_dir) =
+        resolve_pkg_manifest_and_dir(located, meta_base_root, pkg_val, &name)?;
+    let rel_dir = rel_slash(&located.ws_root, &crate_dir);
+    let (crate_ident, has_lib_target) = extract_lib_target_ident(pkg_val, &name);
+    let target_src_paths = extract_metadata_target_src_paths(located, meta_base_root, pkg_val)?;
+    let resolved_features = extract_sorted_node_features(node_val);
+
+    Ok(MetadataPackage {
+        id,
+        name,
+        crate_ident,
+        has_lib_target,
+        manifest_path: orig_manifest,
+        crate_dir,
+        rel_dir,
+        target_src_paths,
+        resolved_features,
+        resolved_dep_enables: BTreeSet::new(),
+    })
+}
+
+fn reject_external_metadata_source(pkg_val: &Value, name: &str) -> Result<(), WorkspacePrepError> {
+    if let Some(src) = pkg_val.get("source").and_then(Value::as_str) {
         let msg = format!(
             "unsupported external dependency `{name}` (source `{src}`); only workspace-internal `path` dependencies are permitted"
         );
         return Err(WorkspacePrepError::unsupported_dep(
-            Some(name),
+            Some(name.to_string()),
             msg.clone(),
             msg,
         ));
     }
+    Ok(())
+}
 
+fn resolve_pkg_manifest_and_dir(
+    located: &LocatedWorkspace,
+    meta_base_root: &Path,
+    pkg_val: &Value,
+    name: &str,
+) -> Result<(PathBuf, PathBuf), WorkspacePrepError> {
     let mp_raw = pkg_val
         .get("manifest_path")
         .and_then(Value::as_str)
         .ok_or_else(|| {
             let msg = format!("package `{name}` missing `manifest_path` in metadata");
-            WorkspacePrepError::resolution(Some(name.clone()), msg.clone(), msg)
+            WorkspacePrepError::resolution(Some(name.to_string()), msg.clone(), msg)
         })?;
     let mp_canon = fs::canonicalize(mp_raw).map_err(|e| {
         let msg = format!("failed to canonicalize package manifest {mp_raw}: {e}");
@@ -533,22 +606,19 @@ pub(super) fn parse_metadata_package(
             ),
         )
     })?;
-    let orig_manifest = validate_existing_file_inside(
-        &located.ws_root.join(rel_manifest),
-        &located.ws_root,
-        &name,
-    )?;
+    let orig_manifest =
+        validate_existing_file_inside(&located.ws_root.join(rel_manifest), &located.ws_root, name)?;
     let crate_dir = orig_manifest
         .parent()
         .ok_or_else(|| {
             let msg = format!("package `{name}` manifest has no parent");
-            WorkspacePrepError::resolution(Some(name.clone()), msg.clone(), msg)
+            WorkspacePrepError::resolution(Some(name.to_string()), msg.clone(), msg)
         })?
         .to_path_buf();
-    let rel_dir = rel_slash(&located.ws_root, &crate_dir);
+    Ok((orig_manifest, crate_dir))
+}
 
-    let (crate_ident, has_lib_target) = extract_lib_target_ident(pkg_val, &name);
-    let target_src_paths = extract_metadata_target_src_paths(located, meta_base_root, pkg_val)?;
+fn extract_sorted_node_features(node_val: &Value) -> Vec<String> {
     let mut resolved_features: Vec<String> = node_val
         .get("features")
         .and_then(Value::as_array)
@@ -561,19 +631,7 @@ pub(super) fn parse_metadata_package(
         .unwrap_or_default();
     resolved_features.sort();
     resolved_features.dedup();
-
-    Ok(MetadataPackage {
-        id,
-        name,
-        crate_ident,
-        has_lib_target,
-        manifest_path: orig_manifest,
-        crate_dir,
-        rel_dir,
-        target_src_paths,
-        resolved_features,
-        resolved_dep_enables: BTreeSet::new(),
-    })
+    resolved_features
 }
 
 pub(super) fn extract_metadata_target_src_paths(
@@ -651,22 +709,27 @@ pub(super) fn collect_normal_dep_ids(
     let mut normal_dep_set = BTreeSet::new();
     let mut q = VecDeque::new();
     if let Some(direct) = normal_edges.get(target_id) {
-        for d in direct {
-            if normal_dep_set.insert(d.clone()) {
-                q.push_back(d.clone());
-            }
-        }
+        enqueue_normal_children(direct, None, &mut normal_dep_set, &mut q);
     }
     while let Some(cur) = q.pop_front() {
         if let Some(children) = normal_edges.get(&cur) {
-            for c in children {
-                if c != target_id && normal_dep_set.insert(c.clone()) {
-                    q.push_back(c.clone());
-                }
-            }
+            enqueue_normal_children(children, Some(target_id), &mut normal_dep_set, &mut q);
         }
     }
     normal_dep_set
+}
+
+fn enqueue_normal_children(
+    children: &[String],
+    skip_id: Option<&str>,
+    visited: &mut BTreeSet<String>,
+    queue: &mut VecDeque<String>,
+) {
+    for c in children {
+        if skip_id != Some(c.as_str()) && visited.insert(c.clone()) {
+            queue.push_back(c.clone());
+        }
+    }
 }
 
 pub(super) type DepDag = (BTreeMap<String, usize>, BTreeMap<String, Vec<String>>);

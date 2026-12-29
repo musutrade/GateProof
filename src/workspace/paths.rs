@@ -7,30 +7,7 @@ pub(super) fn strict_rel_slash(root: &Path, path: &Path) -> Result<String, Works
     })?;
     let mut parts = Vec::new();
     for comp in rel.components() {
-        let Component::Normal(seg) = comp else {
-            let msg = format!("unsafe path component in {}", path.display());
-            return Err(WorkspacePrepError::escape(path.display().to_string(), msg));
-        };
-        let Some(s) = seg.to_str() else {
-            let msg = format!(
-                "non-UTF-8 path segment forbidden in isolated workspace: {}",
-                path.display()
-            );
-            return Err(WorkspacePrepError::resolution(
-                Some(path.display().to_string()),
-                msg.clone(),
-                msg,
-            ));
-        };
-        if s.is_empty() || s.contains('/') || s.contains('\\') || s.contains('\0') {
-            let msg = format!("invalid path segment `{s}` in isolated workspace");
-            return Err(WorkspacePrepError::resolution(
-                Some(path.display().to_string()),
-                msg.clone(),
-                msg,
-            ));
-        }
-        parts.push(s);
+        parts.push(validate_rel_component(comp, path)?);
     }
     if parts.is_empty() {
         let msg = format!(
@@ -44,6 +21,40 @@ pub(super) fn strict_rel_slash(root: &Path, path: &Path) -> Result<String, Works
         ));
     }
     Ok(parts.join("/"))
+}
+
+fn validate_rel_component<'a>(
+    comp: Component<'a>,
+    path: &Path,
+) -> Result<&'a str, WorkspacePrepError> {
+    let Component::Normal(seg) = comp else {
+        let msg = format!("unsafe path component in {}", path.display());
+        return Err(WorkspacePrepError::escape(path.display().to_string(), msg));
+    };
+    let Some(s) = seg.to_str() else {
+        let msg = format!(
+            "non-UTF-8 path segment forbidden in isolated workspace: {}",
+            path.display()
+        );
+        return Err(WorkspacePrepError::resolution(
+            Some(path.display().to_string()),
+            msg.clone(),
+            msg,
+        ));
+    };
+    if is_invalid_rel_segment(s) {
+        let msg = format!("invalid path segment `{s}` in isolated workspace");
+        return Err(WorkspacePrepError::resolution(
+            Some(path.display().to_string()),
+            msg.clone(),
+            msg,
+        ));
+    }
+    Ok(s)
+}
+
+fn is_invalid_rel_segment(s: &str) -> bool {
+    s.is_empty() || s.contains(['/', '\\', '\0'])
 }
 
 pub(super) fn copy_crate_dir_safe(
@@ -66,36 +77,55 @@ pub(super) fn copy_crate_dir_safe(
             let msg = format!("failed to read entry in {}: {e}", src.display());
             WorkspacePrepError::resolution(Some(src.display().to_string()), msg.clone(), msg)
         })?;
-        let name = entry.file_name();
-        let name_str = name.to_string_lossy();
-        let src_path = entry.path();
-        let dst_path = dst.join(&name);
-        let rel_in_crate = src_path.strip_prefix(crate_root).unwrap_or(&src_path);
-        let ft = entry.file_type().map_err(|e| {
-            let msg = format!("failed to stat {}: {e}", src_path.display());
-            WorkspacePrepError::resolution(Some(src_path.display().to_string()), msg.clone(), msg)
-        })?;
-        if ft.is_symlink() {
-            copy_crate_symlink_safe(&src_path, &dst_path, rel_in_crate, ws_root, extra_files)?;
-        } else if ft.is_dir() {
-            if should_skip_dir(&name_str, &src_path) {
-                continue;
-            }
-            copy_crate_dir_safe(crate_root, &src_path, &dst_path, ws_root, extra_files)?;
-        } else if ft.is_file() {
-            if should_skip_copied_file(rel_in_crate, &src_path, extra_files) {
-                continue;
-            }
-            fs::copy(&src_path, &dst_path).map_err(|e| {
-                let msg = format!("failed to copy {}: {e}", src_path.display());
-                WorkspacePrepError::resolution(
-                    Some(src_path.display().to_string()),
-                    msg.clone(),
-                    msg,
-                )
-            })?;
-        }
+        copy_crate_dir_entry(crate_root, &entry, dst, ws_root, extra_files)?;
     }
+    Ok(())
+}
+
+fn copy_crate_dir_entry(
+    crate_root: &Path,
+    entry: &fs::DirEntry,
+    dst: &Path,
+    ws_root: &Path,
+    extra_files: Option<&BTreeSet<PathBuf>>,
+) -> Result<(), WorkspacePrepError> {
+    let name = entry.file_name();
+    let name_str = name.to_string_lossy();
+    let src_path = entry.path();
+    let dst_path = dst.join(&name);
+    let rel_in_crate = src_path.strip_prefix(crate_root).unwrap_or(&src_path);
+    let ft = entry.file_type().map_err(|e| {
+        let msg = format!("failed to stat {}: {e}", src_path.display());
+        WorkspacePrepError::resolution(Some(src_path.display().to_string()), msg.clone(), msg)
+    })?;
+    if ft.is_symlink() {
+        return copy_crate_symlink_safe(&src_path, &dst_path, rel_in_crate, ws_root, extra_files);
+    }
+    if ft.is_dir() {
+        if !should_skip_dir(&name_str, &src_path) {
+            copy_crate_dir_safe(crate_root, &src_path, &dst_path, ws_root, extra_files)?;
+        }
+        return Ok(());
+    }
+    if ft.is_file() {
+        copy_regular_crate_file(&src_path, &dst_path, rel_in_crate, extra_files)?;
+    }
+    Ok(())
+}
+
+fn copy_regular_crate_file(
+    src_path: &Path,
+    dst_path: &Path,
+    rel_in_crate: &Path,
+    extra_files: Option<&BTreeSet<PathBuf>>,
+) -> Result<(), WorkspacePrepError> {
+    if should_skip_copied_file(rel_in_crate, src_path, extra_files) {
+        return Ok(());
+    }
+    fs::copy(src_path, dst_path).map_err(|e| {
+        let msg = format!("failed to copy {}: {e}", src_path.display());
+        WorkspacePrepError::resolution(Some(src_path.display().to_string()), msg.clone(), msg)
+    })?;
     Ok(())
 }
 
@@ -175,6 +205,20 @@ pub(super) fn validate_path_within_workspace(
     label: &str,
     must_exist: bool,
 ) -> Result<PathBuf, WorkspacePrepError> {
+    let lexical = resolve_lexical_within_workspace(base_dir, raw_rel, ws_root, label)?;
+    let exists = walk_path_components_inside(&lexical, raw_rel, ws_root, label, must_exist)?;
+    if !exists || !must_exist {
+        return Ok(lexical);
+    }
+    canonicalize_existing_within_workspace(&lexical, raw_rel, ws_root, label)
+}
+
+fn resolve_lexical_within_workspace(
+    base_dir: &Path,
+    raw_rel: &str,
+    ws_root: &Path,
+    label: &str,
+) -> Result<PathBuf, WorkspacePrepError> {
     if raw_rel.is_empty() || raw_rel.contains('\0') {
         return Err(WorkspacePrepError::escape(
             raw_rel,
@@ -201,57 +245,88 @@ pub(super) fn validate_path_within_workspace(
             ),
         ));
     }
+    Ok(lexical)
+}
+
+fn walk_path_components_inside(
+    lexical: &Path,
+    raw_rel: &str,
+    ws_root: &Path,
+    label: &str,
+    must_exist: bool,
+) -> Result<bool, WorkspacePrepError> {
     let rel = lexical.strip_prefix(ws_root).unwrap_or(Path::new(""));
     let mut cur = ws_root.to_path_buf();
     for comp in rel.components() {
         cur.push(comp);
-        match fs::symlink_metadata(&cur) {
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                if must_exist {
-                    return Err(WorkspacePrepError::missing_dep(
-                        raw_rel,
-                        format!(
-                            "missing workspace dependency/path `{raw_rel}` in `{label}` (expected {})",
-                            lexical.display()
-                        ),
-                    ));
-                }
-                return Ok(lexical);
-            }
-            Err(e) => {
-                let msg = format!("failed to inspect {} in `{label}`: {e}", cur.display());
-                return Err(WorkspacePrepError::resolution(
-                    Some(cur.display().to_string()),
-                    msg.clone(),
-                    msg,
+        if !inspect_ws_path_component(&cur, lexical, raw_rel, ws_root, label, must_exist)? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+fn inspect_ws_path_component(
+    cur: &Path,
+    lexical: &Path,
+    raw_rel: &str,
+    ws_root: &Path,
+    label: &str,
+    must_exist: bool,
+) -> Result<bool, WorkspacePrepError> {
+    match fs::symlink_metadata(cur) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            if must_exist {
+                return Err(WorkspacePrepError::missing_dep(
+                    raw_rel,
+                    format!(
+                        "missing workspace dependency/path `{raw_rel}` in `{label}` (expected {})",
+                        lexical.display()
+                    ),
                 ));
             }
-            Ok(meta) if meta.file_type().is_symlink() => {
-                validate_symlink_stays_inside(&cur, ws_root, label)?;
+            Ok(false)
+        }
+        Err(e) => {
+            let msg = format!("failed to inspect {} in `{label}`: {e}", cur.display());
+            Err(WorkspacePrepError::resolution(
+                Some(cur.display().to_string()),
+                msg.clone(),
+                msg,
+            ))
+        }
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                validate_symlink_stays_inside(cur, ws_root, label)?;
             }
-            Ok(_) => {}
+            Ok(true)
         }
     }
-    if must_exist {
-        let canon = fs::canonicalize(&lexical).map_err(|e| {
-            WorkspacePrepError::missing_dep(
-                raw_rel,
-                format!("failed to resolve `{raw_rel}` in `{label}`: {e}"),
-            )
-        })?;
-        if !canon.starts_with(ws_root) {
-            return Err(WorkspacePrepError::escape(
-                raw_rel,
-                format!(
-                    "resolved path `{}` in `{label}` escapes workspace root {}",
-                    canon.display(),
-                    ws_root.display()
-                ),
-            ));
-        }
-        return Ok(canon);
+}
+
+fn canonicalize_existing_within_workspace(
+    lexical: &Path,
+    raw_rel: &str,
+    ws_root: &Path,
+    label: &str,
+) -> Result<PathBuf, WorkspacePrepError> {
+    let canon = fs::canonicalize(lexical).map_err(|e| {
+        WorkspacePrepError::missing_dep(
+            raw_rel,
+            format!("failed to resolve `{raw_rel}` in `{label}`: {e}"),
+        )
+    })?;
+    if !canon.starts_with(ws_root) {
+        return Err(WorkspacePrepError::escape(
+            raw_rel,
+            format!(
+                "resolved path `{}` in `{label}` escapes workspace root {}",
+                canon.display(),
+                ws_root.display()
+            ),
+        ));
     }
-    Ok(lexical)
+    Ok(canon)
 }
 
 pub(super) fn validate_existing_file_inside(
@@ -284,6 +359,34 @@ pub(super) fn validate_symlink_stays_inside(
     ws_root: &Path,
     label: &str,
 ) -> Result<PathBuf, WorkspacePrepError> {
+    check_symlink_lexical_target(link_path, ws_root, label)?;
+    let canon = fs::canonicalize(link_path).map_err(|e| {
+        WorkspacePrepError::escape(
+            link_path.display().to_string(),
+            format!(
+                "broken or cyclic symlink `{}` ({label}): {e}",
+                link_path.display()
+            ),
+        )
+    })?;
+    if !canon.starts_with(ws_root) {
+        return Err(WorkspacePrepError::escape(
+            link_path.display().to_string(),
+            format!(
+                "symlink `{}` ({label}) resolves outside workspace root {}",
+                link_path.display(),
+                ws_root.display()
+            ),
+        ));
+    }
+    Ok(canon)
+}
+
+fn check_symlink_lexical_target(
+    link_path: &Path,
+    ws_root: &Path,
+    label: &str,
+) -> Result<(), WorkspacePrepError> {
     let raw_target = fs::read_link(link_path).map_err(|e| {
         WorkspacePrepError::escape(
             link_path.display().to_string(),
@@ -319,26 +422,7 @@ pub(super) fn validate_symlink_stays_inside(
             ),
         ));
     }
-    let canon = fs::canonicalize(link_path).map_err(|e| {
-        WorkspacePrepError::escape(
-            link_path.display().to_string(),
-            format!(
-                "broken or cyclic symlink `{}` ({label}): {e}",
-                link_path.display()
-            ),
-        )
-    })?;
-    if !canon.starts_with(ws_root) {
-        return Err(WorkspacePrepError::escape(
-            link_path.display().to_string(),
-            format!(
-                "symlink `{}` ({label}) resolves outside workspace root {}",
-                link_path.display(),
-                ws_root.display()
-            ),
-        ));
-    }
-    Ok(canon)
+    Ok(())
 }
 
 pub(super) fn verify_no_escaping_symlinks_between(
@@ -452,23 +536,37 @@ pub(super) fn wildcard_match(pat: &str, text: &str) -> bool {
     let (mut pi, mut ti) = (0usize, 0usize);
     let (mut star_pi, mut star_ti) = (None, 0usize);
     while ti < t.len() {
-        if pi < p.len() && (p[pi] == b'?' || p[pi] == t[ti]) {
-            pi += 1;
-            ti += 1;
-        } else if pi < p.len() && p[pi] == b'*' {
-            star_pi = Some(pi);
-            pi += 1;
-            star_ti = ti;
-        } else if let Some(sp) = star_pi {
-            pi = sp + 1;
-            star_ti += 1;
-            ti = star_ti;
-        } else {
+        if !advance_wildcard_step(p, t[ti], &mut pi, &mut ti, &mut star_pi, &mut star_ti) {
             return false;
         }
     }
-    while pi < p.len() && p[pi] == b'*' {
-        pi += 1;
+    p[pi..].iter().all(|&b| b == b'*')
+}
+
+fn advance_wildcard_step(
+    p: &[u8],
+    ch: u8,
+    pi: &mut usize,
+    ti: &mut usize,
+    star_pi: &mut Option<usize>,
+    star_ti: &mut usize,
+) -> bool {
+    if p.get(*pi).is_some_and(|&pb| pb == b'?' || pb == ch) {
+        *pi += 1;
+        *ti += 1;
+        return true;
     }
-    pi == p.len()
+    if p.get(*pi) == Some(&b'*') {
+        *star_pi = Some(*pi);
+        *pi += 1;
+        *star_ti = *ti;
+        return true;
+    }
+    if let Some(sp) = *star_pi {
+        *pi = sp + 1;
+        *star_ti += 1;
+        *ti = *star_ti;
+        return true;
+    }
+    false
 }

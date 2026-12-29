@@ -308,36 +308,11 @@ pub(super) fn build_coverage_stage(
 }
 
 pub(super) fn collect_coverage_diagnostics(cov: &CoverageReport) -> Vec<StructuredDiagnostic> {
-    let mut diags = Vec::new();
-    for rec in &cov.functions {
-        let category = match rec.registration_status.as_str() {
-            "unmapped" => Some(RootCauseCategory::UnmappedFunction),
-            "mapped_ungrounded" => Some(RootCauseCategory::UngroundedMapping),
-            "syn_only_unextracted" => Some(RootCauseCategory::UnextractedFunction),
-            "waiver_rejected" => Some(RootCauseCategory::InvalidWaiver),
-            _ => None,
-        };
-        if let Some(cat) = category {
-            let span = rec.file.as_ref().map(|f| SourceSpan {
-                file: f.clone(),
-                line: rec.line,
-                col: rec.col,
-                end_line: None,
-                end_col: None,
-            });
-            diags.push(StructuredDiagnostic {
-                stage: DiagnosticStage::Coverage,
-                category: cat,
-                message: format!(
-                    "function `{}` coverage status `{}` (grounding `{}`)",
-                    rec.function, rec.registration_status, rec.mapping_grounding
-                ),
-                span,
-                exit_code: None,
-                symbol: Some(rec.function.clone()),
-            });
-        }
-    }
+    let mut diags: Vec<StructuredDiagnostic> = cov
+        .functions
+        .iter()
+        .filter_map(coverage_record_diagnostic)
+        .collect();
     for p in &cov.pending_obligations {
         if p.source == "contract_only" {
             diags.push(StructuredDiagnostic {
@@ -351,6 +326,36 @@ pub(super) fn collect_coverage_diagnostics(cov: &CoverageReport) -> Vec<Structur
         }
     }
     diags
+}
+
+fn coverage_record_diagnostic(
+    rec: &crate::coverage::FunctionCoverageRecord,
+) -> Option<StructuredDiagnostic> {
+    let category = match rec.registration_status.as_str() {
+        "unmapped" => RootCauseCategory::UnmappedFunction,
+        "mapped_ungrounded" => RootCauseCategory::UngroundedMapping,
+        "syn_only_unextracted" => RootCauseCategory::UnextractedFunction,
+        "waiver_rejected" => RootCauseCategory::InvalidWaiver,
+        _ => return None,
+    };
+    let span = rec.file.as_ref().map(|f| SourceSpan {
+        file: f.clone(),
+        line: rec.line,
+        col: rec.col,
+        end_line: None,
+        end_col: None,
+    });
+    Some(StructuredDiagnostic {
+        stage: DiagnosticStage::Coverage,
+        category,
+        message: format!(
+            "function `{}` coverage status `{}` (grounding `{}`)",
+            rec.function, rec.registration_status, rec.mapping_grounding
+        ),
+        span,
+        exit_code: None,
+        symbol: Some(rec.function.clone()),
+    })
 }
 
 pub(super) fn check_starter_forbidden(spec_texts: &[String]) -> Option<String> {

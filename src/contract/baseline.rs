@@ -293,6 +293,19 @@ pub(super) fn check_monotonic_list(
     }
 }
 
+pub(super) fn extraction_scope_differs(
+    baseline: &ResolvedContract,
+    cand: &ResolvedContract,
+) -> bool {
+    cand.manifest_rel != baseline.manifest_rel
+        || cand.package != baseline.package
+        || cand.include_namespaces != baseline.include_namespaces
+        || cand.charon_args != baseline.charon_args
+        || cand.aeneas_args != baseline.aeneas_args
+        || cand.keep_trait_impls != baseline.keep_trait_impls
+        || cand.extract_defs != baseline.extract_defs
+}
+
 pub(super) fn check_axioms_and_scope(
     baseline: &ResolvedContract,
     cand: &ResolvedContract,
@@ -306,14 +319,7 @@ pub(super) fn check_axioms_and_scope(
             ));
         }
     }
-    if cand.manifest_rel != baseline.manifest_rel
-        || cand.package != baseline.package
-        || cand.include_namespaces != baseline.include_namespaces
-        || cand.charon_args != baseline.charon_args
-        || cand.aeneas_args != baseline.aeneas_args
-        || cand.keep_trait_impls != baseline.keep_trait_impls
-        || cand.extract_defs != baseline.extract_defs
-    {
+    if extraction_scope_differs(baseline, cand) {
         violations.push(
             "extraction scope (`manifest`, `package`, `include_namespaces`, `charon_args`, `aeneas_args`, `keep_trait_impls`, or `extract_defs`) differs from trusted baseline"
                 .to_string(),
@@ -323,20 +329,20 @@ pub(super) fn check_axioms_and_scope(
     check_coverage_scope(baseline, cand, violations);
 }
 
+fn string_sets_match_baseline(base: &[String], cand: &[String], eff: &[String]) -> bool {
+    let base_set: BTreeSet<&str> = base.iter().map(String::as_str).collect();
+    let cand_set: BTreeSet<&str> = cand.iter().map(String::as_str).collect();
+    let eff_set: BTreeSet<&str> = eff.iter().map(String::as_str).collect();
+    cand_set == base_set && eff_set == base_set
+}
+
 pub(super) fn check_build_flags_against_baseline(
     baseline: &ResolvedContract,
     cand: &ResolvedContract,
     effective_build: &EffectiveBuildFlags<'_>,
     violations: &mut Vec<String>,
 ) {
-    let base_feats: BTreeSet<&str> = baseline.features.iter().map(String::as_str).collect();
-    let cand_feats: BTreeSet<&str> = cand.features.iter().map(String::as_str).collect();
-    let eff_feats: BTreeSet<&str> = effective_build
-        .features
-        .iter()
-        .map(String::as_str)
-        .collect();
-    if cand_feats != base_feats || eff_feats != base_feats {
+    if !string_sets_match_baseline(&baseline.features, &cand.features, effective_build.features) {
         violations.push(format!(
             "extraction `features` modified relative to trusted baseline (expected {:?}, contract {:?}, effective {:?})",
             baseline.features, cand.features, effective_build.features
@@ -352,10 +358,7 @@ pub(super) fn check_build_flags_against_baseline(
             effective_build.no_default_features
         ));
     }
-    let base_cfgs: BTreeSet<&str> = baseline.cfg.iter().map(String::as_str).collect();
-    let cand_cfgs: BTreeSet<&str> = cand.cfg.iter().map(String::as_str).collect();
-    let eff_cfgs: BTreeSet<&str> = effective_build.cfg.iter().map(String::as_str).collect();
-    if cand_cfgs != base_cfgs || eff_cfgs != base_cfgs {
+    if !string_sets_match_baseline(&baseline.cfg, &cand.cfg, effective_build.cfg) {
         violations.push(format!(
             "extraction `cfg` flags modified relative to trusted baseline (expected {:?}, contract {:?}, effective {:?})",
             baseline.cfg, cand.cfg, effective_build.cfg
@@ -409,12 +412,22 @@ pub(super) fn check_prelude_and_helpers(
             "Lean `Prelude` content modified or removed relative to trusted baseline".to_string(),
         );
     }
+    if !check_helper_list_against_baseline(baseline, cand, violations) {
+        return;
+    }
+    check_candidate_helper_safety(baseline, cand, violations);
+}
 
+fn check_helper_list_against_baseline(
+    baseline: &ResolvedContract,
+    cand: &ResolvedContract,
+    violations: &mut Vec<String>,
+) -> bool {
     if cand.helpers.len() < baseline.helpers.len() {
         violations.push(
             "shared Lean specification `helpers` removed relative to trusted baseline".to_string(),
         );
-        return;
+        return false;
     }
     for (idx, base_helper) in baseline.helpers.iter().enumerate() {
         let cand_helper = &cand.helpers[idx];
@@ -425,6 +438,14 @@ pub(super) fn check_prelude_and_helpers(
             ));
         }
     }
+    true
+}
+
+fn check_candidate_helper_safety(
+    baseline: &ResolvedContract,
+    cand: &ResolvedContract,
+    violations: &mut Vec<String>,
+) {
     let mut combined_helpers = cand
         .prelude
         .as_ref()
@@ -465,6 +486,15 @@ pub(super) fn check_theorems_and_obligations(
     cand: &ResolvedContract,
     violations: &mut Vec<String>,
 ) {
+    check_baseline_theorems(baseline, cand, violations);
+    check_baseline_obligations(baseline, cand, violations);
+}
+
+fn check_baseline_theorems(
+    baseline: &ResolvedContract,
+    cand: &ResolvedContract,
+    violations: &mut Vec<String>,
+) {
     let cand_theorems: BTreeMap<&str, &TheoremChallenge> =
         cand.theorems.iter().map(|t| (t.name.as_str(), t)).collect();
 
@@ -485,7 +515,13 @@ pub(super) fn check_theorems_and_obligations(
             ));
         }
     }
+}
 
+fn check_baseline_obligations(
+    baseline: &ResolvedContract,
+    cand: &ResolvedContract,
+    violations: &mut Vec<String>,
+) {
     for (func, base_thms) in &baseline.obligations {
         let Some(cand_thms) = cand.obligations.get(func) else {
             violations.push(format!(

@@ -385,6 +385,15 @@ fn extract_span_text(src: &str, span: &SourceSpan) -> Option<String> {
     if start_line == last {
         return Some(slice_single_line(lines[start_line], span.col, span.end_col));
     }
+    Some(slice_multiline_span(&lines, start_line, last, span))
+}
+
+fn slice_multiline_span(
+    lines: &[&str],
+    start_line: usize,
+    last: usize,
+    span: &SourceSpan,
+) -> String {
     let mut parts = Vec::new();
     for (idx, line) in lines.iter().enumerate().take(last + 1).skip(start_line) {
         if idx == start_line {
@@ -395,7 +404,7 @@ fn extract_span_text(src: &str, span: &SourceSpan) -> Option<String> {
             parts.push((*line).to_string());
         }
     }
-    Some(parts.join("\n"))
+    parts.join("\n")
 }
 
 fn slice_single_line(line: &str, col: Option<usize>, end_col: Option<usize>) -> String {

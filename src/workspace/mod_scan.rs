@@ -12,16 +12,22 @@ pub(super) fn run_mod_path_worklist(
             continue;
         }
         let scan = precheck_single_rust_file_paths(crate_dir, ws_root, &file_path, is_mod_rs)?;
-        for target in scan.extra_files {
-            extra_files.insert(target);
-        }
-        for (mod_file, mod_is_root) in scan.discovered_mods {
-            if mod_file.is_file() && !visited.contains(&(mod_file.clone(), mod_is_root)) {
-                pending.insert((mod_file, mod_is_root));
-            }
-        }
+        extra_files.extend(scan.extra_files);
+        enqueue_discovered_mods(scan.discovered_mods, &visited, &mut pending);
     }
     Ok(())
+}
+
+fn enqueue_discovered_mods(
+    discovered: Vec<(PathBuf, bool)>,
+    visited: &BTreeSet<(PathBuf, bool)>,
+    pending: &mut BTreeSet<(PathBuf, bool)>,
+) {
+    for (mod_file, mod_is_root) in discovered {
+        if mod_file.is_file() && !visited.contains(&(mod_file.clone(), mod_is_root)) {
+            pending.insert((mod_file, mod_is_root));
+        }
+    }
 }
 
 pub(super) fn is_statically_possible_root_file(
@@ -39,8 +45,11 @@ pub(super) fn is_statically_possible_root_file(
         .components()
         .filter_map(|c| c.as_os_str().to_str())
         .collect();
-    let pkg = parsed.get("package");
-    match comps.as_slice() {
+    is_auto_root_components(&comps, parsed.get("package"))
+}
+
+fn is_auto_root_components(comps: &[&str], pkg: Option<&toml::Value>) -> bool {
+    match comps {
         ["build.rs"] | ["src", "lib.rs"] | ["src", "main.rs"] => true,
         ["src", "bin", _] | ["src", "bin", _, "main.rs"] => pkg_auto_enabled(pkg, "autobins"),
         ["examples", _] | ["examples", _, "main.rs"] => pkg_auto_enabled(pkg, "autoexamples"),
@@ -70,23 +79,34 @@ pub(super) fn collect_crate_rs_paths(
             let msg = format!("failed to read entry in {}: {e}", cur.display());
             WorkspacePrepError::resolution(Some(cur.display().to_string()), msg.clone(), msg)
         })?;
-        let path = entry.path();
-        let name = entry.file_name();
-        let name_str = name.to_string_lossy();
-        let ft = entry.file_type().map_err(|e| {
-            let msg = format!("failed to stat {}: {e}", path.display());
-            WorkspacePrepError::resolution(Some(path.display().to_string()), msg.clone(), msg)
-        })?;
-        if ft.is_dir() && !should_skip_dir(&name_str, &path) {
-            collect_crate_rs_paths(crate_dir, &path, out)?;
-        } else if (ft.is_file() || ft.is_symlink())
-            && path.extension().and_then(|e| e.to_str()) == Some("rs")
-        {
-            out.insert(path);
-        }
+        visit_crate_rs_entry(crate_dir, &entry, out)?;
     }
-    let _ = crate_dir;
     Ok(())
+}
+
+fn visit_crate_rs_entry(
+    crate_dir: &Path,
+    entry: &fs::DirEntry,
+    out: &mut BTreeSet<PathBuf>,
+) -> Result<(), WorkspacePrepError> {
+    let path = entry.path();
+    let name = entry.file_name();
+    let name_str = name.to_string_lossy();
+    let ft = entry.file_type().map_err(|e| {
+        let msg = format!("failed to stat {}: {e}", path.display());
+        WorkspacePrepError::resolution(Some(path.display().to_string()), msg.clone(), msg)
+    })?;
+    if ft.is_dir() && !should_skip_dir(&name_str, &path) {
+        return collect_crate_rs_paths(crate_dir, &path, out);
+    }
+    if is_rs_file_or_symlink(&ft, &path) {
+        out.insert(path);
+    }
+    Ok(())
+}
+
+fn is_rs_file_or_symlink(ft: &fs::FileType, path: &Path) -> bool {
+    (ft.is_file() || ft.is_symlink()) && path.extension().and_then(|e| e.to_str()) == Some("rs")
 }
 
 pub(super) struct SingleFilePathScan {
@@ -104,27 +124,17 @@ pub(super) fn precheck_single_rust_file_paths(
         let msg = format!("failed to read Rust source {}: {e}", file_path.display());
         WorkspacePrepError::resolution(Some(file_path.display().to_string()), msg.clone(), msg)
     })?;
-    let (tokens, parsed) = match parse_rust_tokens_and_file(&raw, file_path)? {
-        Some(pair) => pair,
-        None => {
-            return Ok(SingleFilePathScan {
-                extra_files: Vec::new(),
-                discovered_mods: Vec::new(),
-            });
-        }
+    let Some((tokens, parsed)) = parse_rust_tokens_and_file(&raw, file_path)? else {
+        return Ok(SingleFilePathScan {
+            extra_files: Vec::new(),
+            discovered_mods: Vec::new(),
+        });
     };
     let mut token_mod_spans = BTreeSet::new();
     collect_token_stream_mod_spans(tokens, &mut token_mod_spans);
 
     let parent_dir = file_path.parent().unwrap_or(crate_dir);
-    let inline_child_base = if is_mod_rs {
-        parent_dir.to_path_buf()
-    } else {
-        match file_path.file_stem() {
-            Some(stem) => parent_dir.join(stem),
-            None => parent_dir.to_path_buf(),
-        }
-    };
+    let inline_child_base = compute_inline_child_base(file_path, parent_dir, is_mod_rs);
     let mut extra_files = Vec::new();
     let mut discovered_mods = Vec::new();
     let mut visited_mod_spans = BTreeSet::new();
@@ -135,17 +145,28 @@ pub(super) fn precheck_single_rust_file_paths(
         extra_files: &mut extra_files,
         discovered_mods: &mut discovered_mods,
         visited_mod_spans: &mut visited_mod_spans,
+        error: None,
     };
     let scope = ModDirScope {
         attr_base: parent_dir,
         inline_child_base: &inline_child_base,
     };
-    walker.visit_items(&parsed.items, scope)?;
+    walker.walk_items(&parsed.items, scope)?;
     verify_all_mod_tokens_visited(file_path, &token_mod_spans, &visited_mod_spans)?;
     Ok(SingleFilePathScan {
         extra_files,
         discovered_mods,
     })
+}
+
+fn compute_inline_child_base(file_path: &Path, parent_dir: &Path, is_mod_rs: bool) -> PathBuf {
+    if is_mod_rs {
+        return parent_dir.to_path_buf();
+    }
+    match file_path.file_stem() {
+        Some(stem) => parent_dir.join(stem),
+        None => parent_dir.to_path_buf(),
+    }
 }
 
 pub(super) fn parse_rust_tokens_and_file(
@@ -155,37 +176,51 @@ pub(super) fn parse_rust_tokens_and_file(
     let tokens: proc_macro2::TokenStream = match raw.parse() {
         Ok(ts) => ts,
         Err(err) => {
-            if raw.contains("path") || raw.contains("cfg_attr") || raw.contains("mod") {
-                let msg = format!(
+            return fail_closed_on_mod_keywords(
+                raw,
+                file_path,
+                format!(
                     "failed to tokenize Rust source {} to verify `mod`/`#[path]` attributes: {err}",
                     file_path.display()
-                );
-                return Err(WorkspacePrepError::resolution(
-                    Some(file_path.display().to_string()),
-                    msg.clone(),
-                    msg,
-                ));
-            }
-            return Ok(None);
+                ),
+            );
         }
     };
     match syn::parse2::<syn::File>(tokens.clone()) {
         Ok(f) => Ok(Some((tokens, f))),
-        Err(err) => {
-            if raw.contains("path") || raw.contains("cfg_attr") || raw.contains("mod") {
-                let msg = format!(
-                    "failed to parse Rust source {} to verify `#[path]` / `#[cfg_attr]` attributes: {err}",
-                    file_path.display()
-                );
-                return Err(WorkspacePrepError::resolution(
-                    Some(file_path.display().to_string()),
-                    msg.clone(),
-                    msg,
-                ));
-            }
-            Ok(None)
+        Err(err) => fail_closed_on_mod_keywords(
+            raw,
+            file_path,
+            format!(
+                "failed to parse Rust source {} to verify `#[path]` / `#[cfg_attr]` attributes: {err}",
+                file_path.display()
+            ),
+        ),
+    }
+}
+
+fn fail_closed_on_mod_keywords<T>(
+    raw: &str,
+    file_path: &Path,
+    msg: String,
+) -> Result<Option<T>, WorkspacePrepError> {
+    if contains_mod_or_path_keyword(raw) {
+        return Err(WorkspacePrepError::resolution(
+            Some(file_path.display().to_string()),
+            msg.clone(),
+            msg,
+        ));
+    }
+    Ok(None)
+}
+
+fn contains_mod_or_path_keyword(raw: &str) -> bool {
+    for kw in ["path", "cfg_attr", "mod"] {
+        if raw.contains(kw) {
+            return true;
         }
     }
+    false
 }
 
 pub(super) fn collect_token_stream_mod_spans(
