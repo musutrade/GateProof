@@ -843,6 +843,44 @@ fn diagnostics_isolate_primary_failure_blocked_by_dep_sorry_recovery_and_unknown
         DiagnosticAttribution::NotRun
     );
 
+    // Lean 4.36 real synthetic sorry format (`Solution/Guarded.lean:4:8: warning: declaration uses 'sorry'`,
+    // without any quoted theorem name) must be mapped via `solution_sources` spans.
+    let lean436_sources = vec![(
+        "Solution/Guarded.lean".to_string(),
+        "import Model\nimport Solution.Within\ntheorem within_spec : True := by\n  omega\ntheorem guarded_spec : True := by\n  step\n".to_string(),
+    )];
+    let lean436_out = "Solution/Guarded.lean:4:2: error: omega could not prove goal\n\
+                       Solution/Guarded.lean:5:8: warning: declaration uses 'sorry'\n";
+    let isolated_436 =
+        isolate_synthetic_sorry_lines_with_sources(lean436_out, false, &lean436_sources);
+    assert!(isolated_436.contains("guarded_spec"));
+    assert!(
+        isolate_synthetic_sorry_lines_with_sources(lean436_out, true, &lean436_sources).is_empty()
+    );
+
+    let diag_436 = build_group_diagnostics(&GroupDiagnosticsInput {
+        mode: VerificationMode::Critical,
+        required_theorems: &["within_spec".to_string(), "guarded_spec".to_string()],
+        proved_theorems: &BTreeSet::from(["guarded_spec".to_string()]),
+        comparator: Some(&cmp_failed),
+        solution_compile_output: lean436_out,
+        solution_sources: &lean436_sources,
+        dep_graph: Some(&graph),
+        callsite_specs: &[],
+        callsite_eval: None,
+        whole_group_passed: false,
+    });
+    let guarded_436 = diag_436
+        .theorem_diagnostics
+        .iter()
+        .find(|d| d.theorem == "guarded_spec")
+        .unwrap();
+    assert!(guarded_436.synthetic_sorry_isolated);
+    assert_eq!(
+        guarded_436.attribution,
+        DiagnosticAttribution::BlockedByDependency
+    );
+
     // Unknown attribution when compile output has no mappable span.
     let unknown_diag = build_group_diagnostics(&GroupDiagnosticsInput {
         mode: VerificationMode::Strict,
@@ -1006,6 +1044,24 @@ fn group_reverification_leaf_edit_covers_both_upstream_layers_and_receipt_reject
         &mut violations,
     );
     assert!(violations.len() >= 5, "violations: {violations:?}");
+
+    // Even when trusted baseline has `callsites = []`, candidate CANNOT self-approve new callsites!
+    let mut self_approve_violations = Vec::new();
+    check_callsite_policy_against_baseline(
+        &base_pol,
+        &base_pol,
+        &[],
+        &base_specs[..1],
+        &[],
+        &[],
+        &mut self_approve_violations,
+    );
+    assert!(
+        self_approve_violations
+            .iter()
+            .any(|v| v.contains("unapproved callsite obligation")),
+        "expected self-approval rejection, got: {self_approve_violations:?}"
+    );
 
     // Diff callsite inventories catches added/removed/changed arg origins.
     let tj = parse_translation_json(&sample_translation_json_bytes(), "demo", "").unwrap();
@@ -1275,7 +1331,37 @@ fn covers_edge_cases_for_mapping_loss_panic_policy_submodules_and_receipts() {
         "",
     )
     .unwrap();
+    let misc_decls = vec![
+        ExtractedLeanDecl {
+            lean_fqn: "misc.callee".to_string(),
+            module_name: "Misc.Extraction.Funs".to_string(),
+            rust_doc_path: None,
+            source_file: Some("src/lib.rs".to_string()),
+            source_line: Some(1),
+            source_col: Some(0),
+        },
+        ExtractedLeanDecl {
+            lean_fqn: "misc.caller".to_string(),
+            module_name: "Misc.Extraction.Funs".to_string(),
+            rust_doc_path: None,
+            source_file: Some("src/lib.rs".to_string()),
+            source_line: Some(2),
+            source_col: Some(0),
+        },
+    ];
     let misc_inv = build_callsite_inventory(&CallsiteInventoryInput {
+        llbc_walk: &misc_walk,
+        translation: &misc_tj,
+        extracted_decls: &misc_decls,
+        entries: &["misc::caller".to_string()],
+        function_theorems: &BTreeMap::new(),
+        helper_modules: &[],
+        model_deps: &[],
+    });
+    assert!(misc_inv.mapping_errors.is_empty());
+
+    // Empty extracted_decls MUST fail closed with TranslationToLean (never silently bypassed).
+    let empty_decl_inv = build_callsite_inventory(&CallsiteInventoryInput {
         llbc_walk: &misc_walk,
         translation: &misc_tj,
         extracted_decls: &[],
@@ -1284,6 +1370,65 @@ fn covers_edge_cases_for_mapping_loss_panic_policy_submodules_and_receipts() {
         helper_modules: &[],
         model_deps: &[],
     });
+    assert!(empty_decl_inv
+        .mapping_errors
+        .iter()
+        .any(|m| m.step == MappingLossStep::TranslationToLean));
+
+    // Per-branch `can_panic` tracking: panic in branch A must NOT leak to sibling branch B,
+    // while function-level `has_panic_path` still records true and post-join inherits panic.
+    let branch_panic_llbc: serde_json::Value = serde_json::from_str(
+        r#"{
+        "charon_version": "0.1.333", "has_errors": false,
+        "translated": {
+            "crate_name": "bp", "files": [], "type_decls": [],
+            "fun_decls": [
+                { "item_meta": { "is_local": true, "name": [{ "Ident": ["bp", 0] }, { "Ident": ["leaf", 0] }] },
+                  "body": { "Structured": { "locals": { "arg_count": 0, "locals": [] }, "body": { "statements": [{ "kind": "Return" }] } } } },
+                { "item_meta": { "is_local": true, "name": [{ "Ident": ["bp", 0] }, { "Ident": ["branchy", 0] }] },
+                  "body": { "Structured": { "locals": { "arg_count": 1, "locals": [] }, "body": { "statements": [
+                    { "id": 1, "kind": { "Switch": {
+                        "data": { "branches": [[{ "Value": [1, [{ "Bool": true }]] }, 0], [{ "Value": [2, [{ "Bool": false }]] }, 1]], "fallback": null },
+                        "branches": [
+                            { "statements": [
+                                { "id": 2, "kind": { "Assert": { "cond": true } } },
+                                { "id": 3, "kind": { "Call": { "call": { "func": { "Regular": { "kind": { "Fun": 0 } } }, "args": [] }, "dest": { "kind": { "Local": 0 } } } } }
+                            ]},
+                            { "statements": [
+                                { "id": 4, "kind": { "Call": { "call": { "func": { "Regular": { "kind": { "Fun": 0 } } }, "args": [] }, "dest": { "kind": { "Local": 0 } } } } }
+                            ]}
+                        ]
+                    }}},
+                    { "id": 5, "kind": { "Call": { "call": { "func": { "Regular": { "kind": { "Fun": 0 } } }, "args": [] }, "dest": { "kind": { "Local": 0 } } } } },
+                    { "kind": "Return" }
+                  ]}}}
+                }
+            ]
+        }}"#,
+    )
+    .unwrap();
+    let bp_walk = llbc_walk::walk_llbc_value(&branch_panic_llbc, "bp", "", &[]).unwrap();
+    let bp_fn = &bp_walk.functions["bp::branchy"];
+    assert!(bp_fn.has_panic_path);
+    assert_eq!(bp_fn.callsites.len(), 3);
+    let true_call = bp_fn
+        .callsites
+        .iter()
+        .find(|c| c.branch_path_signature == "bool:true")
+        .unwrap();
+    let false_call = bp_fn
+        .callsites
+        .iter()
+        .find(|c| c.branch_path_signature == "bool:false")
+        .unwrap();
+    let join_call = bp_fn
+        .callsites
+        .iter()
+        .find(|c| c.branch_path_signature == "root")
+        .unwrap();
+    assert!(true_call.can_panic);
+    assert!(!false_call.can_panic);
+    assert!(join_call.can_panic);
     let expr_spec = vec![CallsiteObligationSpec {
         obligation_id: "caller_callee_0".to_string(),
         entry: "misc::caller".to_string(),

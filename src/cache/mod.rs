@@ -300,11 +300,8 @@ struct ExtractCacheManifest {
     stdout: String,
     stderr: String,
     files: BTreeMap<String, String>,
-    #[serde(default)]
     translation_json_schema_version: String,
-    #[serde(default)]
     translation_json_sha256: BTreeMap<String, String>,
-    #[serde(default)]
     aeneas_version: Option<String>,
 }
 

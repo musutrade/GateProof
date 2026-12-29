@@ -265,9 +265,6 @@ fn check_lean_decl_uniqueness(
     decl_counts: &BTreeMap<String, usize>,
     mapping_errors: &mut Vec<MappingLossRecord>,
 ) {
-    if decl_counts.is_empty() {
-        return;
-    }
     match decl_counts.get(lean_name).copied().unwrap_or(0) {
         1 => {}
         0 => mapping_errors.push(MappingLossRecord {

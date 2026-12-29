@@ -96,17 +96,39 @@ pub fn isolate_synthetic_sorry_lines(
     compile_output: &str,
     lean_build_passed: bool,
 ) -> BTreeSet<String> {
-    let mut isolated = BTreeSet::new();
+    isolate_synthetic_sorry_lines_with_sources(compile_output, lean_build_passed, &[])
+}
+
+/// Detect Lean error-recovery synthetic `sorryAx` / `declaration uses 'sorry'` lines using both
+/// inline quoted declaration names and `file:line:col: warning:` span mapping against
+/// `solution_sources` (matching real Lean 4.36 warnings such as
+/// `Solution/Guarded.lean:8:8: warning: declaration uses 'sorry'`).
+pub fn isolate_synthetic_sorry_lines_with_sources(
+    compile_output: &str,
+    lean_build_passed: bool,
+    solution_sources: &[(String, String)],
+) -> BTreeSet<String> {
     if lean_build_passed {
-        return isolated;
+        return BTreeSet::new();
     }
+    let thm_spans = index_theorem_line_ranges(solution_sources);
+    collect_isolated_sorries(compile_output, &thm_spans)
+}
+
+fn collect_isolated_sorries(
+    compile_output: &str,
+    thm_spans: &BTreeMap<String, TheoremLineRange>,
+) -> BTreeSet<String> {
+    let mut isolated = BTreeSet::new();
     for line in compile_output.lines() {
         let trimmed = line.trim();
-        let is_sorry_warning = trimmed.contains("declaration uses 'sorry'")
-            || trimmed.contains("uses 'sorryAx'")
-            || (trimmed.contains("sorryAx") && trimmed.contains("warning:"));
-        if is_sorry_warning {
-            if let Some(thm) = extract_quoted_decl_name(trimmed) {
+        if !is_synthetic_sorry_warning_line(trimmed) {
+            continue;
+        }
+        if let Some(thm) = extract_quoted_decl_name(trimmed) {
+            isolated.insert(thm);
+        } else if let Some(parsed) = parse_lean_diag_line(trimmed, ": warning:") {
+            if let Some(thm) = match_error_to_theorem(&parsed, thm_spans) {
                 isolated.insert(thm);
             }
         }
@@ -114,15 +136,24 @@ pub fn isolate_synthetic_sorry_lines(
     isolated
 }
 
+fn is_synthetic_sorry_warning_line(trimmed: &str) -> bool {
+    trimmed.contains("declaration uses 'sorry'")
+        || trimmed.contains("uses 'sorryAx'")
+        || (trimmed.contains("sorryAx") && trimmed.contains("warning:"))
+}
+
 fn extract_quoted_decl_name(line: &str) -> Option<String> {
-    let start = line.find('\'')?;
-    let rest = &line[start + 1..];
-    let end = rest.find('\'')?;
-    let name = &rest[..end];
-    if name == "sorry" || name == "sorryAx" || name.is_empty() {
-        return None;
+    let mut rest = line;
+    while let Some(start) = rest.find('\'') {
+        let after_start = &rest[start + 1..];
+        let end = after_start.find('\'')?;
+        let name = &after_start[..end];
+        if !name.is_empty() && name != "sorry" && name != "sorryAx" {
+            return Some(name.to_string());
+        }
+        rest = &after_start[end + 1..];
     }
-    Some(name.to_string())
+    None
 }
 
 /// Build structured per-theorem & per-callsite diagnostics while preserving whole-group
@@ -132,10 +163,12 @@ fn extract_quoted_decl_name(line: &str) -> Option<String> {
 pub fn build_group_diagnostics(input: &GroupDiagnosticsInput<'_>) -> GroupDiagnosticsReport {
     let (lean_k_state, nanoda_k_state) = resolve_kernel_states(input.mode, input.comparator);
     let lean_build_passed = input.comparator.is_some_and(|c| c.lean_build_passed);
-    let isolated_sorries =
-        isolate_synthetic_sorry_lines(input.solution_compile_output, lean_build_passed);
-
     let thm_spans = index_theorem_line_ranges(input.solution_sources);
+    let isolated_sorries = if lean_build_passed {
+        BTreeSet::new()
+    } else {
+        collect_isolated_sorries(input.solution_compile_output, &thm_spans)
+    };
     let compile_errs = parse_lean_compile_errors(input.solution_compile_output);
     let direct_thm_errs = map_errors_to_theorems(&compile_errs, &thm_spans, input.comparator);
 
@@ -209,9 +242,13 @@ fn parse_lean_compile_errors(output: &str) -> Vec<ParsedCompileError> {
 }
 
 fn parse_lean_error_line(line: &str) -> Option<ParsedCompileError> {
-    let err_pos = line.find(": error:")?;
-    let loc = &line[..err_pos];
-    let msg = line[err_pos + ": error:".len()..].trim().to_string();
+    parse_lean_diag_line(line, ": error:")
+}
+
+fn parse_lean_diag_line(line: &str, marker: &str) -> Option<ParsedCompileError> {
+    let marker_pos = line.find(marker)?;
+    let loc = &line[..marker_pos];
+    let msg = line[marker_pos + marker.len()..].trim().to_string();
     let mut parts = loc.rsplitn(3, ':');
     let col = parts.next()?.parse::<usize>().ok()?;
     let line_num = parts.next()?.parse::<usize>().ok()?;

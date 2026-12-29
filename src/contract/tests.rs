@@ -542,3 +542,25 @@ fn baseline_detects_deleted_theorem_obligation_scope_and_helper_changes() {
     );
     assert!(joined2.contains("`helpers` removed"), "{joined2}");
 }
+
+#[test]
+fn load_contract_rejects_mixing_lean_specs_and_spec_modules() {
+    let dir = tempdir().unwrap();
+    let p = write_sample_contract(
+        dir.path(),
+        "strict",
+        r#"
+[[spec_modules]]
+name = "Leaf"
+file = "proofs/Spec.lean"
+functions = ["demo::id"]
+theorems = ["t_ok"]
+"#,
+    );
+    let err = load_formal_contract(&p).unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("cannot specify both `[lean].spec`/`[lean].specs` and `[[spec_modules]]`"),
+        "unexpected err: {err}"
+    );
+}

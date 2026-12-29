@@ -377,8 +377,11 @@ fn walk_single_fun_decl(
     };
 
     if let Some(body) = structured.get("body") {
-        let mut origins = init.initial_origins;
-        let _ = walk_block(body, &BranchPath::root(), &mut origins, &mut state);
+        let mut pstate = PathState {
+            origins: init.initial_origins,
+            has_panic: false,
+        };
+        let _ = walk_block(body, &BranchPath::root(), &mut pstate, &mut state);
     }
 
     Some(LlbcFunctionCallsites {
@@ -445,10 +448,16 @@ fn init_locals_and_params(decl: &Value, structured: &Value) -> InitialLocals {
     }
 }
 
+#[derive(Clone)]
+struct PathState {
+    origins: BTreeMap<u64, ArgOrigin>,
+    has_panic: bool,
+}
+
 fn walk_block(
     block: &Value,
     path: &BranchPath,
-    origins: &mut BTreeMap<u64, ArgOrigin>,
+    pstate: &mut PathState,
     state: &mut FnWalkState<'_>,
 ) -> bool {
     let Some(stmts) = block.get("statements").and_then(Value::as_array) else {
@@ -456,7 +465,7 @@ fn walk_block(
     };
     let mut cur_path = path.clone();
     for stmt in stmts {
-        if walk_statement(stmt, &mut cur_path, origins, state) {
+        if walk_statement(stmt, &mut cur_path, pstate, state) {
             return true;
         }
     }
@@ -466,34 +475,35 @@ fn walk_block(
 fn walk_statement(
     stmt: &Value,
     cur_path: &mut BranchPath,
-    origins: &mut BTreeMap<u64, ArgOrigin>,
+    pstate: &mut PathState,
     state: &mut FnWalkState<'_>,
 ) -> bool {
     let Some(kind) = stmt.get("kind") else {
         return false;
     };
     if let Some(s) = kind.as_str() {
-        return handle_str_stmt(s, state);
+        return handle_str_stmt(s, pstate, state);
     }
     let Some(obj) = kind.as_object() else {
         return false;
     };
     if let Some(assign) = obj.get("Assign").and_then(Value::as_array) {
-        handle_assign(assign, cur_path, origins, state);
+        handle_assign(assign, cur_path, pstate, state);
         return false;
     }
     if let Some(call_obj) = obj.get("Call") {
-        handle_call_stmt(stmt, call_obj, cur_path, origins, state);
+        handle_call_stmt(stmt, call_obj, cur_path, pstate, state);
         return false;
     }
     if let Some(sw) = obj.get("Switch") {
-        return handle_switch_stmt(sw, cur_path, origins, state);
+        return handle_switch_stmt(sw, cur_path, pstate, state);
     }
-    handle_misc_stmt(obj, cur_path, origins, state)
+    handle_misc_stmt(obj, cur_path, pstate, state)
 }
 
-fn handle_str_stmt(s: &str, state: &mut FnWalkState<'_>) -> bool {
+fn handle_str_stmt(s: &str, pstate: &mut PathState, state: &mut FnWalkState<'_>) -> bool {
     if s == "Abort" {
+        pstate.has_panic = true;
         state.has_panic_path = true;
         return true;
     }
@@ -503,20 +513,22 @@ fn handle_str_stmt(s: &str, state: &mut FnWalkState<'_>) -> bool {
 fn handle_misc_stmt(
     obj: &serde_json::Map<String, Value>,
     cur_path: &BranchPath,
-    origins: &mut BTreeMap<u64, ArgOrigin>,
+    pstate: &mut PathState,
     state: &mut FnWalkState<'_>,
 ) -> bool {
     if obj.contains_key("Abort") {
+        pstate.has_panic = true;
         state.has_panic_path = true;
         return true;
     }
     if obj.contains_key("Assert") {
+        pstate.has_panic = true;
         state.has_panic_path = true;
         return false;
     }
     if let Some(loop_body) = obj.get("Loop") {
         state.has_loop = true;
-        let _ = walk_block(loop_body, cur_path, origins, state);
+        let _ = walk_block(loop_body, cur_path, pstate, state);
     }
     false
 }
@@ -524,7 +536,7 @@ fn handle_misc_stmt(
 fn handle_switch_stmt(
     sw: &Value,
     cur_path: &mut BranchPath,
-    origins: &mut BTreeMap<u64, ArgOrigin>,
+    pstate: &mut PathState,
     state: &mut FnWalkState<'_>,
 ) -> bool {
     let Some(branches) = sw.get("branches").and_then(Value::as_array) else {
@@ -542,17 +554,17 @@ fn handle_switch_stmt(
         })
         .unwrap_or_default();
 
-    let mut falling_through: Vec<(BranchPath, BTreeMap<u64, ArgOrigin>)> = Vec::new();
+    let mut falling_through: Vec<(BranchPath, PathState)> = Vec::new();
     for (idx, br) in branches.iter().enumerate() {
         let dec = decisions
             .get(idx)
             .cloned()
             .unwrap_or(super::branch_sig::BranchDecision::Otherwise);
         let br_path = cur_path.push(dec);
-        let mut br_origins = origins.clone();
-        let terminated = walk_block(br, &br_path, &mut br_origins, state);
+        let mut br_pstate = pstate.clone();
+        let terminated = walk_block(br, &br_path, &mut br_pstate, state);
         if !terminated {
-            falling_through.push((br_path, br_origins));
+            falling_through.push((br_path, br_pstate));
         }
     }
 
@@ -560,9 +572,11 @@ fn handle_switch_stmt(
         return true;
     }
     if falling_through.len() == 1 {
-        let (ft_path, ft_origins) = falling_through.remove(0);
+        let (ft_path, ft_pstate) = falling_through.remove(0);
         *cur_path = ft_path;
-        *origins = ft_origins;
+        *pstate = ft_pstate;
+    } else if falling_through.iter().any(|(_, ps)| ps.has_panic) {
+        pstate.has_panic = true;
     }
     false
 }
@@ -570,7 +584,7 @@ fn handle_switch_stmt(
 fn handle_assign(
     assign: &[Value],
     cur_path: &BranchPath,
-    origins: &mut BTreeMap<u64, ArgOrigin>,
+    pstate: &mut PathState,
     state: &mut FnWalkState<'_>,
 ) {
     if assign.len() != 2 {
@@ -581,6 +595,7 @@ fn handle_assign(
     };
     let rhs = &assign[1];
     if rhs_has_panic_op(rhs) {
+        pstate.has_panic = true;
         state.has_panic_path = true;
     }
     if rhs_creates_closure(rhs) {
@@ -593,8 +608,8 @@ fn handle_assign(
             span: None,
         });
     }
-    let origin = eval_rvalue_origin(rhs, origins, &state.tables.const_dedup);
-    origins.insert(dst_local, origin);
+    let origin = eval_rvalue_origin(rhs, &pstate.origins, &state.tables.const_dedup);
+    pstate.origins.insert(dst_local, origin);
 }
 
 fn rhs_has_panic_op(rhs: &Value) -> bool {
@@ -619,7 +634,7 @@ fn handle_call_stmt(
     stmt: &Value,
     call_obj: &Value,
     cur_path: &BranchPath,
-    origins: &mut BTreeMap<u64, ArgOrigin>,
+    pstate: &mut PathState,
     state: &mut FnWalkState<'_>,
 ) {
     let call_inner = call_obj.get("call").unwrap_or(call_obj);
@@ -629,13 +644,14 @@ fn handle_call_stmt(
     let (callee_def_id, callee_def_path, call_kind) =
         classify_call_target(func_val, state.caller_def_id, state.tables);
 
-    let arg_origins = collect_call_arg_origins(call_inner, origins, &state.tables.const_dedup);
+    let arg_origins =
+        collect_call_arg_origins(call_inner, &pstate.origins, &state.tables.const_dedup);
     let ordinal = next_branch_ordinal(&mut state.ordinals, &branch_sig, &callee_def_path);
     let dest_local = call_obj.get("dest").and_then(extract_local_index);
     let result_binding = dest_local.and_then(|id| state.local_names.get(&id).cloned().flatten());
 
     if let Some(dst) = dest_local {
-        origins.insert(
+        pstate.origins.insert(
             dst,
             ArgOrigin::CallResult {
                 callee_def_path: callee_def_path.clone(),
@@ -671,7 +687,7 @@ fn handle_call_stmt(
         result_binding,
         span,
         llbc_stmt_id: stmt.get("id").and_then(Value::as_u64),
-        can_panic: state.has_panic_path,
+        can_panic: pstate.has_panic,
     });
 }
 

@@ -169,14 +169,14 @@ fn resolve_comparator_tools(toolchain: &ResolvedToolchain) -> Result<ComparatorT
 
 fn prepare_judge_sources(
     input: &ComparatorInput<'_>,
-) -> std::result::Result<PreparedJudgeSources, Box<ComparatorOutcome>> {
+) -> Result<std::result::Result<PreparedJudgeSources, Box<ComparatorOutcome>>> {
     let helper_texts: Vec<&str> = input
         .contract
         .helpers
         .iter()
         .map(|h| h.content.as_str())
         .collect();
-    let (solution_lean, submodules, solution_sources) = build_solution_sources(input);
+    let (solution_lean, submodules, solution_sources) = build_solution_sources(input)?;
     let mut static_diags = collect_user_compat_injection_diags(input, &solution_sources);
     let model_lean = assemble_model_lean_with_adapter(
         input.prelude_text,
@@ -207,43 +207,42 @@ fn prepare_judge_sources(
         ));
     }
     if !static_diags.is_empty() {
-        return Err(Box::new(static_rejection_outcome(
+        return Ok(Err(Box::new(static_rejection_outcome(
             input,
             model_lean_sha256,
             static_diags,
-        )));
+        ))));
     }
-    Ok(PreparedJudgeSources {
+    Ok(Ok(PreparedJudgeSources {
         model_lean,
         model_lean_sha256,
         challenge_lean,
         solution_lean,
         submodules,
         solution_sources,
-    })
+    }))
 }
 
-fn build_solution_sources(
-    input: &ComparatorInput<'_>,
-) -> (String, Option<RenderedSubmoduleSet>, Vec<(String, String)>) {
+type BuiltSolutionSources = (String, Option<RenderedSubmoduleSet>, Vec<(String, String)>);
+
+fn build_solution_sources(input: &ComparatorInput<'_>) -> Result<BuiltSolutionSources> {
     let use_submodules =
         !input.contract.spec_modules.is_empty() || input.contract.callsite_policy.submodule_layout;
     if use_submodules {
-        if let Some(rendered) = build_rendered_submodules(input) {
-            let mut sources = rendered.submodule_files.clone();
-            sources.push((
-                "Solution.lean".to_string(),
-                rendered.root_solution_lean.clone(),
-            ));
-            return (rendered.root_solution_lean.clone(), Some(rendered), sources);
-        }
+        let rendered = build_rendered_submodules(input)?;
+        let mut sources = rendered.submodule_files.clone();
+        sources.push((
+            "Solution.lean".to_string(),
+            rendered.root_solution_lean.clone(),
+        ));
+        return Ok((rendered.root_solution_lean.clone(), Some(rendered), sources));
     }
     let flat = render_solution_module_for_profile(input.spec_texts, input.runtime_profile);
     let sources = vec![("Solution.lean".to_string(), flat.clone())];
-    (flat, None, sources)
+    Ok((flat, None, sources))
 }
 
-fn build_rendered_submodules(input: &ComparatorInput<'_>) -> Option<RenderedSubmoduleSet> {
+fn build_rendered_submodules(input: &ComparatorInput<'_>) -> Result<RenderedSubmoduleSet> {
     let stems: Vec<String> = input
         .contract
         .specs
@@ -261,36 +260,50 @@ fn build_rendered_submodules(input: &ComparatorInput<'_>) -> Option<RenderedSubm
         &stems,
         &input.contract.callsites,
         None,
-    )
-    .ok()?;
+    )?;
     let unit_bodies = collect_submodule_bodies(input, &layout)?;
-    render_submodule_files(layout, &unit_bodies, input.runtime_profile).ok()
+    render_submodule_files(layout, &unit_bodies, input.runtime_profile)
 }
 
 fn collect_submodule_bodies(
     input: &ComparatorInput<'_>,
     layout: &LeanSubmoduleLayout,
-) -> Option<Vec<String>> {
+) -> Result<Vec<String>> {
     if input.contract.spec_modules.is_empty() {
-        return (input.spec_texts.len() == layout.modules.len()).then(|| input.spec_texts.to_vec());
+        if input.spec_texts.len() != layout.modules.len() {
+            bail!(
+                "loaded spec_texts count ({}) does not match planned submodule count ({})",
+                input.spec_texts.len(),
+                layout.modules.len()
+            );
+        }
+        return Ok(input.spec_texts.to_vec());
     }
-    let by_mod_name: BTreeMap<String, &crate::callsite::SpecModuleDecl> = input
+    if input.spec_texts.len() != input.contract.spec_modules.len() {
+        bail!(
+            "loaded spec_texts count ({}) does not match declared `[[spec_modules]]` count ({})",
+            input.spec_texts.len(),
+            input.contract.spec_modules.len()
+        );
+    }
+    let by_mod_name: BTreeMap<String, &str> = input
         .contract
         .spec_modules
         .iter()
-        .map(|m| (format!("Solution.{}", m.name), m))
+        .zip(input.spec_texts.iter())
+        .map(|(m, text)| (format!("Solution.{}", m.name), text.as_str()))
         .collect();
     let mut bodies = Vec::with_capacity(layout.modules.len());
     for unit in &layout.modules {
-        let decl = by_mod_name.get(&unit.module_name)?;
-        let abs = if decl.file.is_absolute() {
-            decl.file.clone()
-        } else {
-            input.contract.base_dir.join(&decl.file)
+        let Some(body) = by_mod_name.get(&unit.module_name) else {
+            bail!(
+                "planned submodule `{}` missing from loaded `[[spec_modules]]` texts",
+                unit.module_name
+            );
         };
-        bodies.push(fs::read_to_string(&abs).ok()?);
+        bodies.push((*body).to_string());
     }
-    Some(bodies)
+    Ok(bodies)
 }
 
 fn create_judge_tempdir(workspace_dir: &Path) -> Result<tempfile::TempDir> {
@@ -409,7 +422,7 @@ fn evaluate_failed_sandbox_build(
 /// (Lean default kernel + `nanoda_bin` in `critical` mode).
 pub fn run_lake_comparator(input: &ComparatorInput<'_>) -> Result<ComparatorOutcome> {
     let tools = resolve_comparator_tools(input.toolchain)?;
-    let prepared = match prepare_judge_sources(input) {
+    let prepared = match prepare_judge_sources(input)? {
         Ok(sources) => sources,
         Err(rejected) => return Ok(*rejected),
     };

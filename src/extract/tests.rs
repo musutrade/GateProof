@@ -4147,7 +4147,10 @@ fn g4_rework1_extract_cache_rejects_disallowed_artifact_with_valid_sidecar() {
         "stderr": "",
         "files": {
             "target/evil.sh": evil_sha
-        }
+        },
+        "translation_json_schema_version": crate::callsite::TRANSLATION_JSON_SCHEMA_VERSION,
+        "translation_json_sha256": {},
+        "aeneas_version": null
     });
     let raw_manifest = serde_json::to_vec_pretty(&manifest_json).unwrap();
     fs::write(entry_dir.join("entry.json"), &raw_manifest).unwrap();

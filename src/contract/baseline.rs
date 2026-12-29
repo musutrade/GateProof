@@ -59,6 +59,12 @@ pub(super) fn resolve_contract_specs_with_modules(
     lean: &LeanConfig,
     spec_modules: &[crate::callsite::SpecModuleDecl],
 ) -> Result<Vec<PathBuf>> {
+    let has_lean_specs = lean.spec.is_some() || !lean.specs.is_empty();
+    if has_lean_specs && !spec_modules.is_empty() {
+        bail!(
+            "formal contract cannot specify both `[lean].spec`/`[lean].specs` and `[[spec_modules]]`; declare spec files in one place"
+        );
+    }
     let mut specs = Vec::new();
     if let Some(single) = &lean.spec {
         specs.push(resolve_rel(base_dir, single));
@@ -66,7 +72,7 @@ pub(super) fn resolve_contract_specs_with_modules(
     for path in &lean.specs {
         specs.push(resolve_rel(base_dir, path));
     }
-    if specs.is_empty() && !spec_modules.is_empty() {
+    if !spec_modules.is_empty() {
         for m in spec_modules {
             specs.push(resolve_rel(base_dir, &m.file));
         }

@@ -548,33 +548,54 @@ fn callsite_branch_signature_positive_and_negative_corpus() {
     )
     .unwrap();
 
+    let sig_decls = vec![
+        gateprobes_rust_lean::extract::ExtractedLeanDecl {
+            lean_fqn: "sig_demo.leaf".to_string(),
+            module_name: "SigDemo.Extraction.Funs".to_string(),
+            rust_doc_path: None,
+            source_file: Some("src/lib.rs".to_string()),
+            source_line: Some(1),
+            source_col: Some(0),
+        },
+        gateprobes_rust_lean::extract::ExtractedLeanDecl {
+            lean_fqn: "sig_demo.top".to_string(),
+            module_name: "SigDemo.Extraction.Funs".to_string(),
+            rust_doc_path: None,
+            source_file: Some("src/lib.rs".to_string()),
+            source_line: Some(2),
+            source_col: Some(0),
+        },
+    ];
     let inv_if = build_callsite_inventory(&CallsiteInventoryInput {
         llbc_walk: &walk_llbc_value(&llbc_if, "sig_demo", "", &[]).unwrap(),
         translation: &tj,
-        extracted_decls: &[],
+        extracted_decls: &sig_decls,
         entries: &["sig_demo::top".to_string()],
         function_theorems: &BTreeMap::new(),
         helper_modules: &[],
         model_deps: &[],
     });
+    assert!(inv_if.mapping_errors.is_empty());
     let inv_match = build_callsite_inventory(&CallsiteInventoryInput {
         llbc_walk: &walk_llbc_value(&llbc_match, "sig_demo", "", &[]).unwrap(),
         translation: &tj,
-        extracted_decls: &[],
+        extracted_decls: &sig_decls,
         entries: &["sig_demo::top".to_string()],
         function_theorems: &BTreeMap::new(),
         helper_modules: &[],
         model_deps: &[],
     });
+    assert!(inv_match.mapping_errors.is_empty());
     let inv_moved = build_callsite_inventory(&CallsiteInventoryInput {
         llbc_walk: &walk_llbc_value(&llbc_moved, "sig_demo", "", &[]).unwrap(),
         translation: &tj,
-        extracted_decls: &[],
+        extracted_decls: &sig_decls,
         entries: &["sig_demo::top".to_string()],
         function_theorems: &BTreeMap::new(),
         helper_modules: &[],
         model_deps: &[],
     });
+    assert!(inv_moved.mapping_errors.is_empty());
 
     assert!(!diff_callsite_inventories(&inv_if, &inv_match).has_changes());
     assert_eq!(inv_if.callsites[0].anchor, inv_match.callsites[0].anchor);

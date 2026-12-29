@@ -1211,19 +1211,9 @@ fi
     let lake_ok = "#!/bin/sh\necho 'Running Lean default kernel on solution'\necho 'Lean default kernel accepts the solution'\necho 'Your solution is okay!'\n";
     let tc = make_fake_comparator_toolchain(dir.path(), lean_ok, export_ok, lake_ok);
 
-    // 1. Explicit `[[spec_modules]]` layout.
-    let proofs_dir = dir.path().join("proofs");
-    fs::create_dir_all(&proofs_dir).unwrap();
-    fs::write(
-        proofs_dir.join("Leaf.lean"),
-        "theorem leaf_ok : True := trivial\n",
-    )
-    .unwrap();
-    fs::write(
-        proofs_dir.join("Top.lean"),
-        "theorem t_ok : True := leaf_ok\n",
-    )
-    .unwrap();
+    // 1. Explicit `[[spec_modules]]` layout (built strictly from pre-loaded spec_texts; no second disk read).
+    let leaf_src = "theorem leaf_ok : True := trivial\n".to_string();
+    let top_src = "theorem t_ok : True := leaf_ok\n".to_string();
 
     let mut contract = sample_strict_contract(VerificationMode::Strict);
     contract.base_dir = dir.path().to_path_buf();
@@ -1243,6 +1233,28 @@ fi
             theorems: vec!["t_ok".to_string()],
         },
     ];
+    let explicit_spec_texts = vec![leaf_src, top_src];
+
+    // Mismatched spec_texts count must fail closed (never silently fall back to flat Solution.lean).
+    let mismatch_err = run_lake_comparator(&ComparatorInput {
+        workspace_dir: dir.path(),
+        crate_ns: "demo",
+        prelude_text: "import Std\n",
+        extracted_body: "def f := 1\n",
+        external_imports: &[],
+        spec_texts: &[],
+        contract: &contract,
+        mode: VerificationMode::Strict,
+        runtime_profile: RuntimeProfile::MinimalPrelude,
+        runtime_inspection: None,
+        compat_adapter_lean: None,
+        toolchain: &tc,
+        model_cache: None,
+    })
+    .unwrap_err();
+    assert!(mismatch_err
+        .to_string()
+        .contains("does not match declared `[[spec_modules]]` count"));
 
     let out = run_lake_comparator(&ComparatorInput {
         workspace_dir: dir.path(),
@@ -1250,7 +1262,7 @@ fi
         prelude_text: "import Std\n",
         extracted_body: "def f := 1\n",
         external_imports: &[],
-        spec_texts: &[],
+        spec_texts: &explicit_spec_texts,
         contract: &contract,
         mode: VerificationMode::Strict,
         runtime_profile: RuntimeProfile::MinimalPrelude,
@@ -1277,6 +1289,24 @@ fi
         "theorem leaf_ok : True := trivial\n".to_string(),
         "theorem t_ok : True := leaf_ok\n".to_string(),
     ];
+    // Mismatched layered spec_texts count also fails closed (never falls back to flat).
+    assert!(run_lake_comparator(&ComparatorInput {
+        workspace_dir: dir.path(),
+        crate_ns: "demo",
+        prelude_text: "import Std\n",
+        extracted_body: "def f := 1\n",
+        external_imports: &[],
+        spec_texts: &spec_texts[..1],
+        contract: &layered,
+        mode: VerificationMode::Strict,
+        runtime_profile: RuntimeProfile::MinimalPrelude,
+        runtime_inspection: None,
+        compat_adapter_lean: None,
+        toolchain: &tc,
+        model_cache: None,
+    })
+    .is_err());
+
     let out2 = run_lake_comparator(&ComparatorInput {
         workspace_dir: dir.path(),
         crate_ns: "demo",

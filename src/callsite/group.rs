@@ -369,7 +369,7 @@ fn check_callsite_specs_against_baseline(
         }
     }
     for id in cand_map.keys() {
-        if !base_map.contains_key(id) && !base_callsites.is_empty() {
+        if !base_map.contains_key(id) {
             violations.push(format!(
                 "candidate introduced unapproved callsite obligation `{id}` not pinned in trusted baseline"
             ));

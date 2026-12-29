@@ -35,9 +35,9 @@ pub use branch_sig::{
     format_branch_path_signature, normalize_branch_path, BranchDecision, BranchPath,
 };
 pub use diagnostics::{
-    build_group_diagnostics, isolate_synthetic_sorry_lines, CallsiteDiagnostic,
-    DiagnosticAttribution, GroupDiagnosticsInput, GroupDiagnosticsReport, KernelRunState,
-    TheoremDiagnostic,
+    build_group_diagnostics, isolate_synthetic_sorry_lines,
+    isolate_synthetic_sorry_lines_with_sources, CallsiteDiagnostic, DiagnosticAttribution,
+    GroupDiagnosticsInput, GroupDiagnosticsReport, KernelRunState, TheoremDiagnostic,
 };
 pub use group::{
     check_callsite_policy_against_baseline, compute_report_digest, diff_callsite_inventories,
