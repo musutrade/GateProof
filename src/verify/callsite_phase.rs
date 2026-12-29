@@ -280,9 +280,9 @@ use crate::incremental::{
     build_dependency_graph_from_callsite, build_reuse_key_input, compute_group_snapshot_key,
     mint_candidate_receipt, resolve_version_bindings, split_charon_aeneas_timings,
     CacheTemperature, CandidateReceiptInput, DependencyGraph, FallbackEvent, FallbackReason,
-    GraphBuildInput, IncrementalArtifactStore, IncrementalExecutionMode, IncrementalMetrics,
-    IncrementalMetricsInput, IncrementalReport, IncrementalReuseKeyInput, ResourceSnapshot,
-    ReuseKeyBuildInput, VersionBindings, INCREMENTAL_REPORT_SCHEMA,
+    GraphBuildInput, GroupSnapshotKeyInput, IncrementalArtifactStore, IncrementalExecutionMode,
+    IncrementalMetrics, IncrementalMetricsInput, IncrementalReport, IncrementalReuseKeyInput,
+    ResourceSnapshot, ReuseKeyBuildInput, VersionBindings, INCREMENTAL_REPORT_SCHEMA,
 };
 use std::collections::BTreeSet;
 use std::time::SystemTime;
@@ -337,12 +337,15 @@ pub(super) fn prepare_incremental_run(
         IncrementalExecutionMode::FullGroup
     };
     let versions = resolve_version_bindings(input.contract, input.inputs);
-    let group_snapshot_key = compute_group_snapshot_key(
-        input.crate_name,
-        input.cfg.mode,
-        input.cfg.runtime.profile,
-        &input.contract.callsite_policy.entries,
-    );
+    let group_snapshot_key = compute_group_snapshot_key(&GroupSnapshotKeyInput {
+        crate_name: input.crate_name,
+        mode: input.cfg.mode,
+        runtime_profile: input.cfg.runtime.profile,
+        entries: &input.contract.callsite_policy.entries,
+        baseline_contract_sha256: input.inputs.baseline_contract_sha256.as_deref(),
+        contract_sha256: &input.contract.contract_sha256,
+        versions: &versions,
+    });
     let store = input.cache_root.map(IncrementalArtifactStore::new);
     let (baseline_graph, pre_fallbacks) =
         load_baseline_graph_opt(store.as_ref(), &group_snapshot_key);

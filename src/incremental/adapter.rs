@@ -412,19 +412,41 @@ pub fn resolve_version_bindings(
     }
 }
 
+/// Inputs for computing the stable group baseline snapshot key in `IncrementalArtifactStore`.
+pub struct GroupSnapshotKeyInput<'a> {
+    pub crate_name: &'a str,
+    pub mode: VerificationMode,
+    pub runtime_profile: RuntimeProfile,
+    pub entries: &'a [String],
+    pub baseline_contract_sha256: Option<&'a str>,
+    pub contract_sha256: &'a str,
+    pub versions: &'a VersionBindings,
+}
+
 /// Stable group snapshot key used to locate the previous verified baseline dependency graph in
-/// `IncrementalArtifactStore`. Changes on crate name, mode, runtime profile, or entry set.
-pub fn compute_group_snapshot_key(
-    crate_name: &str,
-    mode: VerificationMode,
-    runtime_profile: RuntimeProfile,
-    entries: &[String],
-) -> String {
-    let mut sorted_entries = entries.to_vec();
+/// `IncrementalArtifactStore`. Changes on crate name, mode, runtime profile, entry set,
+/// baseline contract (falling back to contract SHA-256), or any version binding so baseline
+/// migrations and version upgrades cleanly fall back and publish a fresh snapshot without
+/// deadlocking against an immutable older directory.
+pub fn compute_group_snapshot_key(input: &GroupSnapshotKeyInput<'_>) -> String {
+    let mut sorted_entries = input.entries.to_vec();
     sorted_entries.sort();
+    let effective_baseline = input
+        .baseline_contract_sha256
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or(input.contract_sha256);
     let payload = format!(
-        "gp-group-snapshot/v1|{crate_name}|{mode}|{runtime_profile}|{}",
-        sorted_entries.join(",")
+        "gp-group-snapshot/v2|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}",
+        input.crate_name,
+        input.mode,
+        input.runtime_profile,
+        sorted_entries.join(","),
+        effective_baseline,
+        input.versions.plugin_version,
+        input.versions.translation_json_schema_version,
+        input.versions.locked_aeneas_version,
+        input.versions.branch_path_signature_version,
+        input.versions.module_layout_version,
     );
     sha256_bytes(payload.as_bytes())
 }

@@ -1657,19 +1657,59 @@ theorems = ["entry_t"]
     });
     assert!(rk.compute_key().is_ok());
 
-    let gkey1 = compute_group_snapshot_key(
-        "demo",
-        VerificationMode::Critical,
-        RuntimeProfile::MinimalPrelude,
-        &["b".into(), "a".into()],
-    );
-    let gkey2 = compute_group_snapshot_key(
-        "demo",
-        VerificationMode::Critical,
-        RuntimeProfile::MinimalPrelude,
-        &["a".into(), "b".into()],
-    );
+    let versions = resolve_version_bindings(&contract, &inputs);
+    let gkey1 = compute_group_snapshot_key(&GroupSnapshotKeyInput {
+        crate_name: "demo",
+        mode: VerificationMode::Critical,
+        runtime_profile: RuntimeProfile::MinimalPrelude,
+        entries: &["b".into(), "a".into()],
+        baseline_contract_sha256: None,
+        contract_sha256: &contract.contract_sha256,
+        versions: &versions,
+    });
+    let gkey2 = compute_group_snapshot_key(&GroupSnapshotKeyInput {
+        crate_name: "demo",
+        mode: VerificationMode::Critical,
+        runtime_profile: RuntimeProfile::MinimalPrelude,
+        entries: &["a".into(), "b".into()],
+        baseline_contract_sha256: None,
+        contract_sha256: &contract.contract_sha256,
+        versions: &versions,
+    });
     assert_eq!(gkey1, gkey2);
+    // Changing baseline_contract_sha256 or any VersionBindings field produces a distinct key.
+    let gkey_base_b1 = compute_group_snapshot_key(&GroupSnapshotKeyInput {
+        crate_name: "demo",
+        mode: VerificationMode::Critical,
+        runtime_profile: RuntimeProfile::MinimalPrelude,
+        entries: &["a".into(), "b".into()],
+        baseline_contract_sha256: Some("b1-sha"),
+        contract_sha256: &contract.contract_sha256,
+        versions: &versions,
+    });
+    let gkey_base_b2 = compute_group_snapshot_key(&GroupSnapshotKeyInput {
+        crate_name: "demo",
+        mode: VerificationMode::Critical,
+        runtime_profile: RuntimeProfile::MinimalPrelude,
+        entries: &["a".into(), "b".into()],
+        baseline_contract_sha256: Some("b2-sha"),
+        contract_sha256: &contract.contract_sha256,
+        versions: &versions,
+    });
+    assert_ne!(gkey_base_b1, gkey_base_b2);
+    assert_ne!(gkey1, gkey_base_b1);
+    let mut upgraded_versions = versions.clone();
+    upgraded_versions.locked_aeneas_version = "build-new-aeneas".to_string();
+    let gkey_upgraded = compute_group_snapshot_key(&GroupSnapshotKeyInput {
+        crate_name: "demo",
+        mode: VerificationMode::Critical,
+        runtime_profile: RuntimeProfile::MinimalPrelude,
+        entries: &["a".into(), "b".into()],
+        baseline_contract_sha256: None,
+        contract_sha256: &contract.contract_sha256,
+        versions: &upgraded_versions,
+    });
+    assert_ne!(gkey1, gkey_upgraded);
 
     // split_charon_aeneas_timings covers hit, cold with llbc, and cold without llbc.
     let now = SystemTime::now();

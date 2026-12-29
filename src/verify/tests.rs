@@ -1281,4 +1281,65 @@ exit 0
         "fail mismatches: {:?}",
         eq_fail.mismatches
     );
+
+    // 5. Baseline contract migration (B1 -> B2) triggers BaselineMigration fallback & publishes B2 snapshot.
+    fs::write(
+        proj.join("proofs/Entry.lean"),
+        "-- restored valid entry\nopen inc_demo\ntheorem entry_spec (x : Std.U32) : inc_demo.entry x = ok x := rfl\n#print axioms entry_spec\n",
+    )
+    .unwrap();
+    let baseline_b1 = proj.join("baseline-b1.toml");
+    let baseline_b2 = proj.join("baseline-b2.toml");
+    let contract_toml = fs::read_to_string(&contract_path).unwrap();
+    fs::write(&baseline_b1, format!("# baseline b1\n{contract_toml}")).unwrap();
+    fs::write(&baseline_b2, format!("# baseline b2\n{contract_toml}")).unwrap();
+
+    let mut b1_args = args.clone();
+    b1_args.baseline_contract = Some(baseline_b1);
+    let b1_cold = run_verify(&b1_args, &tc_args).unwrap();
+    assert!(b1_cold.passed, "b1 cold failed: {:?}", b1_cold.errors);
+    let b1_inc = b1_cold.incremental.as_ref().unwrap();
+    assert_eq!(
+        b1_inc.effective_mode,
+        crate::incremental::IncrementalExecutionMode::FullGroup
+    );
+    assert!(b1_inc
+        .fallback_events
+        .iter()
+        .any(|e| e.reason == crate::incremental::FallbackReason::BaselineMigration));
+
+    // Migrate --baseline-contract from B1 to B2 on the same cache root -> must miss B1 and emit BaselineMigration.
+    let mut b2_args = args.clone();
+    b2_args.baseline_contract = Some(baseline_b2);
+    let b2_migrated = run_verify(&b2_args, &tc_args).unwrap();
+    assert!(
+        b2_migrated.passed,
+        "b2 migration failed: {:?}",
+        b2_migrated.errors
+    );
+    let b2_inc = b2_migrated.incremental.as_ref().unwrap();
+    assert_eq!(
+        b2_inc.effective_mode,
+        crate::incremental::IncrementalExecutionMode::FullGroup
+    );
+    assert!(b2_inc
+        .fallback_events
+        .iter()
+        .any(|e| e.reason == crate::incremental::FallbackReason::BaselineMigration));
+
+    // Subsequent caller-only edit under B2 must hit the newly published B2 baseline snapshot (no deadlock!).
+    fs::write(
+        proj.join("proofs/Entry.lean"),
+        "-- b2 caller edit\nopen inc_demo\ntheorem entry_spec (x : Std.U32) : inc_demo.entry x = ok x := rfl\n#print axioms entry_spec\n",
+    )
+    .unwrap();
+    let b2_warm = run_verify(&b2_args, &tc_args).unwrap();
+    assert!(b2_warm.passed, "b2 warm failed: {:?}", b2_warm.errors);
+    let b2_warm_inc = b2_warm.incremental.as_ref().unwrap();
+    assert_eq!(
+        b2_warm_inc.effective_mode,
+        crate::incremental::IncrementalExecutionMode::Incremental
+    );
+    assert!(b2_warm_inc.reused_modules.contains("Solution.Leaf"));
+    assert!(b2_warm_inc.reverified_modules.contains("Solution.Entry"));
 }

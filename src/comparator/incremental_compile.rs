@@ -98,6 +98,39 @@ fn run_plain_solution_compile(
     })
 }
 
+#[derive(Clone, Copy)]
+struct LogCheckpoint {
+    stdout_len: usize,
+    stderr_len: usize,
+    fresh_lean_len: usize,
+}
+
+impl LogCheckpoint {
+    fn capture(logs: &SandboxLogAccumulator) -> Self {
+        Self {
+            stdout_len: logs.stdout.len(),
+            stderr_len: logs.stderr.len(),
+            fresh_lean_len: logs.fresh_lean_output.len(),
+        }
+    }
+
+    fn restore(self, logs: &mut SandboxLogAccumulator) {
+        logs.stdout.truncate(self.stdout_len);
+        logs.stderr.truncate(self.stderr_len);
+        logs.fresh_lean_output.truncate(self.fresh_lean_len);
+        logs.solution_compile_output.clear();
+    }
+}
+
+fn wipe_and_recreate_solution_out_dir(judge_dir: &Path) -> Result<()> {
+    let sol_out = judge_dir.join("out/Solution");
+    if sol_out.exists() {
+        fs::remove_dir_all(&sol_out)?;
+    }
+    fs::create_dir_all(&sol_out)?;
+    Ok(())
+}
+
 fn run_incremental_submodule_compile(
     req: &SandboxCompileRequest<'_>,
     layout: &LeanSubmoduleLayout,
@@ -105,6 +138,7 @@ fn run_incremental_submodule_compile(
     logs: &mut SandboxLogAccumulator,
 ) -> Result<SolutionCompileResult> {
     let started = Instant::now();
+    let post_challenge_logs = LogCheckpoint::capture(logs);
     let specs = build_submodule_specs(layout, req.solution_sources);
     let model_olean_sha = hash_file_optional(&req.judge_dir.join("out/Model.olean"));
     let mut base_imports = BTreeMap::new();
@@ -123,6 +157,9 @@ fn run_incremental_submodule_compile(
         restore_dest_root: Some(req.judge_dir),
     };
     let mut plan = plan_incremental_verification(&plan_req);
+    if plan.effective_mode == IncrementalExecutionMode::FullGroup {
+        wipe_and_recreate_solution_out_dir(req.judge_dir)?;
+    }
     let had_reused = !plan.reused_modules.is_empty();
 
     let (failed, mut module_timings) =
@@ -130,7 +167,14 @@ fn run_incremental_submodule_compile(
 
     if let Some(err_out) = failed {
         if had_reused {
-            return retry_full_group_after_reused_failure(req, layout, &mut plan, started, logs);
+            return retry_full_group_after_reused_failure(
+                req,
+                layout,
+                &mut plan,
+                started,
+                post_challenge_logs,
+                logs,
+            );
         }
         return Ok(SolutionCompileResult {
             failed: Some(err_out),
@@ -140,7 +184,15 @@ fn run_incremental_submodule_compile(
         });
     }
 
-    compile_root_solution_step(req, layout, &mut plan, &mut module_timings, started, logs)
+    compile_root_solution_step(
+        req,
+        layout,
+        &mut plan,
+        &mut module_timings,
+        started,
+        post_challenge_logs,
+        logs,
+    )
 }
 
 fn compile_root_solution_step(
@@ -149,12 +201,18 @@ fn compile_root_solution_step(
     plan: &mut IncrementalPlan,
     module_timings: &mut Vec<ModuleCompileTiming>,
     started: Instant,
+    post_challenge_logs: LogCheckpoint,
     logs: &mut SandboxLogAccumulator,
 ) -> Result<SolutionCompileResult> {
     let had_reused = !plan.reused_modules.is_empty();
     let root_solution_original = fs::read_to_string(req.judge_dir.join("Solution.lean")).ok();
     if had_reused {
-        append_reused_axiom_prints(req.judge_dir, layout, &plan.reused_modules)?;
+        append_reused_axiom_prints(
+            req.judge_dir,
+            layout,
+            req.solution_sources,
+            &plan.reused_modules,
+        )?;
     }
 
     let root_start = Instant::now();
@@ -174,7 +232,14 @@ fn compile_root_solution_step(
     });
     if root_fail.is_some() && had_reused {
         restore_original_solution_file(req.judge_dir, root_solution_original.as_deref());
-        return retry_full_group_after_reused_failure(req, layout, plan, started, logs);
+        return retry_full_group_after_reused_failure(
+            req,
+            layout,
+            plan,
+            started,
+            post_challenge_logs,
+            logs,
+        );
     }
 
     Ok(SolutionCompileResult {
@@ -360,12 +425,11 @@ fn retry_full_group_after_reused_failure(
     layout: &LeanSubmoduleLayout,
     plan: &mut IncrementalPlan,
     started: Instant,
+    post_challenge_logs: LogCheckpoint,
     logs: &mut SandboxLogAccumulator,
 ) -> Result<SolutionCompileResult> {
-    let sol_out = req.judge_dir.join("out/Solution");
-    let _ = fs::remove_dir_all(&sol_out);
-    fs::create_dir_all(&sol_out)?;
-    logs.solution_compile_output.clear();
+    wipe_and_recreate_solution_out_dir(req.judge_dir)?;
+    post_challenge_logs.restore(logs);
     plan.effective_mode = IncrementalExecutionMode::FullGroup;
     plan.reverified_modules
         .extend(plan.reused_modules.iter().cloned());
@@ -404,23 +468,48 @@ fn compile_single_lean_unit(
     Ok(None)
 }
 
-fn append_reused_axiom_prints(
-    judge_dir: &Path,
+fn collect_reused_printed_theorems(
     layout: &LeanSubmoduleLayout,
+    solution_sources: &[(String, String)],
     reused_modules: &BTreeSet<String>,
-) -> Result<()> {
-    let mut prints = Vec::new();
+) -> Vec<String> {
+    let source_by_rel: BTreeMap<&str, &str> = solution_sources
+        .iter()
+        .map(|(rel, content)| (rel.as_str(), content.as_str()))
+        .collect();
+    let mut theorems = Vec::new();
     let mut seen = BTreeSet::new();
     for unit in &layout.modules {
         if !reused_modules.contains(&unit.module_name) {
             continue;
         }
         for thm in &unit.theorems {
-            if seen.insert(thm.as_str()) {
-                prints.push(format!("#print axioms {thm}"));
+            if seen.insert(thm.clone()) {
+                theorems.push(thm.clone());
+            }
+        }
+        if let Some(&src) = source_by_rel.get(unit.source_rel_path.as_str()) {
+            for thm in crate::axioms::discover_printed_theorems(&[src]) {
+                if seen.insert(thm.clone()) {
+                    theorems.push(thm);
+                }
             }
         }
     }
+    theorems
+}
+
+pub(super) fn append_reused_axiom_prints(
+    judge_dir: &Path,
+    layout: &LeanSubmoduleLayout,
+    solution_sources: &[(String, String)],
+    reused_modules: &BTreeSet<String>,
+) -> Result<()> {
+    let prints: Vec<String> =
+        collect_reused_printed_theorems(layout, solution_sources, reused_modules)
+            .into_iter()
+            .map(|thm| format!("#print axioms {thm}"))
+            .collect();
     if prints.is_empty() {
         return Ok(());
     }

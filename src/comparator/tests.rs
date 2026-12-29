@@ -1328,3 +1328,461 @@ fi
     assert!(out2.report.solution_okay);
     assert_eq!(out2.submodule_layout.unwrap().modules.len(), 2);
 }
+
+#[test]
+fn layered_spec_reused_submodules_preserve_print_axioms_parity() {
+    let dir = tempfile::tempdir().unwrap();
+    let judge_dir = dir.path();
+    fs::write(
+        judge_dir.join("Solution.lean"),
+        "import Solution.Leaf\nimport Solution.Top\n",
+    )
+    .unwrap();
+
+    // Layered-spec layout leaves `unit.theorems` empty, while the module source carries `#print axioms`.
+    let layout = crate::callsite::LeanSubmoduleLayout {
+        layout_version: crate::callsite::SUBMODULE_LAYOUT_VERSION.to_string(),
+        root_module: "Solution".to_string(),
+        out_dir_rel: "out".to_string(),
+        modules: vec![
+            crate::callsite::LeanSubmoduleUnit {
+                module_name: "Solution.Leaf".to_string(),
+                source_rel_path: "Solution/Leaf.lean".to_string(),
+                olean_rel_path: "out/Solution/Leaf.olean".to_string(),
+                imports: vec!["Model".to_string()],
+                functions: Vec::new(),
+                theorems: Vec::new(),
+                callsite_obligation_ids: Vec::new(),
+                layer_depth: 0,
+            },
+            crate::callsite::LeanSubmoduleUnit {
+                module_name: "Solution.Top".to_string(),
+                source_rel_path: "Solution/Top.lean".to_string(),
+                olean_rel_path: "out/Solution/Top.olean".to_string(),
+                imports: vec!["Model".to_string(), "Solution.Leaf".to_string()],
+                functions: Vec::new(),
+                theorems: vec!["top_thm".to_string()],
+                callsite_obligation_ids: Vec::new(),
+                layer_depth: 1,
+            },
+        ],
+    };
+    let solution_sources = vec![
+        (
+            "Solution/Leaf.lean".to_string(),
+            "theorem leaf_thm : True := trivial\n#print axioms leaf_thm\n".to_string(),
+        ),
+        (
+            "Solution/Top.lean".to_string(),
+            "theorem top_thm : True := leaf_thm\n#print axioms top_thm\n".to_string(),
+        ),
+    ];
+    let reused: BTreeSet<String> = ["Solution.Leaf".to_string(), "Solution.Top".to_string()]
+        .into_iter()
+        .collect();
+
+    append_reused_axiom_prints(judge_dir, &layout, &solution_sources, &reused).unwrap();
+
+    let updated = fs::read_to_string(judge_dir.join("Solution.lean")).unwrap();
+    let discovered = crate::axioms::discover_printed_theorems(&[updated.as_str()]);
+    assert_eq!(discovered, vec!["leaf_thm", "top_thm"]);
+}
+
+fn sample_inc_reuse_key_input() -> crate::incremental::IncrementalReuseKeyInput {
+    crate::incremental::IncrementalReuseKeyInput {
+        schema: crate::incremental::INCREMENTAL_KEY_SCHEMA.to_string(),
+        environment: crate::incremental::EnvironmentKeyInput {
+            schema: crate::incremental::INCREMENTAL_KEY_SCHEMA.to_string(),
+            versions: crate::incremental::VersionBindings {
+                plugin_version: env!("CARGO_PKG_VERSION").to_string(),
+                translation_json_schema_version:
+                    crate::incremental::DEFAULT_TRANSLATION_JSON_SCHEMA_VERSION.to_string(),
+                locked_aeneas_version: "build-test".to_string(),
+                branch_path_signature_version:
+                    crate::incremental::DEFAULT_BRANCH_PATH_SIGNATURE_VERSION.to_string(),
+                module_layout_version: crate::incremental::DEFAULT_MODULE_LAYOUT_VERSION
+                    .to_string(),
+            },
+            tool_lock_sha256: Some("11".repeat(32)),
+            toolchain_digest_sha256: "22".repeat(32),
+            runtime_profile: RuntimeProfile::MinimalPrelude,
+            runtime_manifest_sha256: Some("33".repeat(32)),
+            runtime_bundle_sha256: Some("44".repeat(32)),
+            mode: VerificationMode::Strict,
+            kernels: vec!["lean_default".to_string()],
+            allowed_axioms: vec!["propext".to_string()],
+            compile_options: crate::incremental::CompileOptionsKey {
+                keep_trait_impls: false,
+                extract_defs: Vec::new(),
+                charon_args: None,
+                aeneas_args: None,
+                lean_flags: vec!["-R".to_string(), ".".to_string()],
+                module_layout_version: crate::incremental::DEFAULT_MODULE_LAYOUT_VERSION
+                    .to_string(),
+            },
+        },
+        extract_cache_key: "55".repeat(32),
+        model_cache_key: "66".repeat(32),
+        input_closure_sha256: "77".repeat(32),
+        contract_sha256: "88".repeat(32),
+        baseline_contract_sha256: None,
+        semantic_model_sha256: "99".repeat(32),
+        translation_json_sha256: "aa".repeat(32),
+    }
+}
+
+fn build_two_mod_graph(
+    versions: &crate::incremental::VersionBindings,
+    top_sha: &str,
+) -> crate::incremental::DependencyGraph {
+    let mut g = crate::incremental::DependencyGraph::new(versions.clone());
+    g.insert_node(crate::incremental::DepNode {
+        id: "Solution.Leaf".to_string(),
+        kind: crate::incremental::DepNodeKind::LeanModule,
+        content_sha256: "leaf-v1".to_string(),
+        module_name: Some("Solution.Leaf".to_string()),
+        group_id: Some("group:demo".to_string()),
+    });
+    g.insert_node(crate::incremental::DepNode {
+        id: "Solution.Top".to_string(),
+        kind: crate::incremental::DepNodeKind::LeanModule,
+        content_sha256: top_sha.to_string(),
+        module_name: Some("Solution.Top".to_string()),
+        group_id: Some("group:demo".to_string()),
+    });
+    g.add_edge(
+        "Solution.Top",
+        "Solution.Leaf",
+        crate::incremental::DepEdgeKind::ImportsModule,
+    );
+    g
+}
+
+fn two_mod_explicit_contract(base_dir: &Path) -> ResolvedContract {
+    let mut contract = sample_strict_contract(VerificationMode::Strict);
+    contract.base_dir = base_dir.to_path_buf();
+    contract.contract_sha256 = "88".repeat(32);
+    contract.spec_modules = vec![
+        crate::callsite::SpecModuleDecl {
+            name: "Leaf".to_string(),
+            file: PathBuf::from("proofs/Leaf.lean"),
+            imports: Vec::new(),
+            functions: vec!["demo::leaf".to_string()],
+            theorems: vec!["leaf_ok".to_string()],
+        },
+        crate::callsite::SpecModuleDecl {
+            name: "Top".to_string(),
+            file: PathBuf::from("proofs/Top.lean"),
+            imports: vec!["Leaf".to_string()],
+            functions: vec!["demo::top".to_string()],
+            theorems: vec!["t_ok".to_string()],
+        },
+    ];
+    contract
+}
+
+struct FakeCachedModule<'a> {
+    env_key: &'a str,
+    contract_sha: &'a str,
+    model_sha: &'a str,
+    module_name: &'a str,
+    src_text: &'a str,
+    olean_rel: &'a str,
+    extra_sidecars: &'a [(&'a str, &'a [u8])],
+}
+
+fn store_fake_cached_module(
+    store: &crate::incremental::IncrementalArtifactStore,
+    spec: &FakeCachedModule<'_>,
+) -> String {
+    let stage = tempfile::tempdir().unwrap();
+    let olean_path = stage.path().join(spec.olean_rel);
+    fs::create_dir_all(olean_path.parent().unwrap()).unwrap();
+    fs::write(&olean_path, b"reused-olean-bytes").unwrap();
+    for (rel, data) in spec.extra_sidecars {
+        let p = stage.path().join(rel);
+        fs::create_dir_all(p.parent().unwrap()).unwrap();
+        fs::write(&p, data).unwrap();
+    }
+    let key = crate::incremental::ModuleArtifactKeyInput {
+        schema: crate::incremental::INCREMENTAL_MODULE_CACHE_SCHEMA.to_string(),
+        environment_key_sha256: spec.env_key.to_string(),
+        contract_sha256: spec.contract_sha.to_string(),
+        module_name: spec.module_name.to_string(),
+        module_source_sha256: sha256_bytes(spec.src_text.as_bytes()),
+        imported_artifact_sha256s: BTreeMap::from([(
+            "Model".to_string(),
+            spec.model_sha.to_string(),
+        )]),
+    }
+    .compute_key()
+    .unwrap();
+    let pub_res = store.store_module(&key, spec.module_name, spec.olean_rel, stage.path());
+    assert!(
+        matches!(
+            pub_res,
+            crate::incremental::ModuleStorePublish::Published { .. }
+                | crate::incremental::ModuleStorePublish::VerifiedConcurrentWinner { .. }
+        ),
+        "unexpected store_module result: {pub_res:?}"
+    );
+    key
+}
+
+fn render_two_mod_preview(
+    dir: &Path,
+    contract: &ResolvedContract,
+    spec_texts: &[String],
+) -> RenderedSubmoduleSet {
+    let dummy_tc = make_fake_comparator_toolchain(dir, "#!/bin/sh\n", "#!/bin/sh\n", "#!/bin/sh\n");
+    build_rendered_submodules(&ComparatorInput {
+        workspace_dir: dir,
+        crate_ns: "demo",
+        prelude_text: "import Std\n",
+        extracted_body: "def f := 1\n",
+        external_imports: &[],
+        spec_texts,
+        contract,
+        mode: VerificationMode::Strict,
+        runtime_profile: RuntimeProfile::MinimalPrelude,
+        runtime_inspection: None,
+        compat_adapter_lean: None,
+        toolchain: &dummy_tc,
+        model_cache: None,
+    })
+    .unwrap()
+}
+
+#[test]
+fn reused_failure_retry_resets_stale_logs_and_preserves_challenge_output() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache_dir = dir.path().join("inc-cache");
+    let store = crate::incremental::IncrementalArtifactStore::new(&cache_dir);
+    let contract = two_mod_explicit_contract(dir.path());
+    let spec_texts = vec![
+        "theorem leaf_ok : True := trivial\n".to_string(),
+        "theorem t_ok : True := leaf_ok\n".to_string(),
+    ];
+    let rk = sample_inc_reuse_key_input();
+    let env_key = rk.environment.compute_key().unwrap();
+    let rendered = render_two_mod_preview(dir.path(), &contract, &spec_texts);
+    let model_sha = sha256_bytes(b"olean:Model.lean");
+    store_fake_cached_module(
+        &store,
+        &FakeCachedModule {
+            env_key: &env_key,
+            contract_sha: &contract.contract_sha256,
+            model_sha: &model_sha,
+            module_name: "Solution.Leaf",
+            src_text: &rendered.submodule_files[0].1,
+            olean_rel: "out/Solution/Leaf.olean",
+            extra_sidecars: &[
+                ("out/Solution/Leaf.olean.private", b"stale-private-sidecar"),
+                ("out/Solution/Leaf.ilean", b"stale-ilean-sidecar"),
+            ],
+        },
+    );
+
+    // Reused Leaf.olean (+ sidecar) causes Top.lean to fail once with stale markers; retry succeeds cleanly.
+    let lean_retry = r#"#!/bin/sh
+OUT=""
+SRC=""
+while [ "$#" -gt 0 ]; do
+  if [ "$1" = "-o" ]; then OUT="$2"; shift 2; else SRC="$1"; shift; fi
+done
+mkdir -p "$(dirname "$OUT")"
+if [ "$SRC" = "Solution/Top.lean" ] && [ -f "out/Solution/Leaf.olean.private" ]; then
+  echo "STALE_REUSED_STDOUT_MARKER"
+  echo "'t_ok' depends on axioms: [sorryAx]"
+  echo "STALE_REUSED_STDERR_MARKER" >&2
+  exit 1
+fi
+printf "olean:%s" "$SRC" > "$OUT"
+if [ "$SRC" = "Challenge.lean" ]; then
+  echo "info: Challenge.lean:5:0: GATE_TYPE_CONSTS t_ok [True]"
+fi
+"#;
+    let export_ok = "#!/bin/sh\necho export_ok\n";
+    let lake_ok = "#!/bin/sh\necho 'Running Lean default kernel on solution'\necho 'Lean default kernel accepts the solution'\necho 'Your solution is okay!'\n";
+    let tc_retry = make_fake_comparator_toolchain(dir.path(), lean_retry, export_ok, lake_ok);
+    let base_g = build_two_mod_graph(&rk.environment.versions, "top-v1");
+    let cand_g = build_two_mod_graph(&rk.environment.versions, "top-v2");
+    let inc_ctx = IncrementalComparatorContext {
+        requested_mode: crate::incremental::IncrementalExecutionMode::Incremental,
+        reuse_key_input: &rk,
+        baseline_graph: Some(&base_g),
+        candidate_graph: &cand_g,
+        store: Some(&store),
+    };
+    let out = run_lake_comparator_incremental(
+        &ComparatorInput {
+            workspace_dir: dir.path(),
+            crate_ns: "demo",
+            prelude_text: "import Std\n",
+            extracted_body: "def f := 1\n",
+            external_imports: &[],
+            spec_texts: &spec_texts,
+            contract: &contract,
+            mode: VerificationMode::Strict,
+            runtime_profile: RuntimeProfile::MinimalPrelude,
+            runtime_inspection: None,
+            compat_adapter_lean: None,
+            toolchain: &tc_retry,
+            model_cache: None,
+        },
+        Some(&inc_ctx),
+    )
+    .unwrap();
+    assert!(out.report.solution_okay, "errors: {:?}", out.report.errors);
+    assert!(out.elaborated_type_constants.contains_key("t_ok"));
+    assert!(!out
+        .solution_compile_output
+        .contains("STALE_REUSED_STDOUT_MARKER"));
+    assert!(!out
+        .command_output
+        .combined()
+        .contains("STALE_REUSED_STDOUT_MARKER"));
+    assert!(!out
+        .command_output
+        .combined()
+        .contains("STALE_REUSED_STDERR_MARKER"));
+    assert!(!out.command_output.combined().contains("sorryAx"));
+    let plan = out.incremental_plan.as_ref().unwrap();
+    assert_eq!(
+        plan.effective_mode,
+        crate::incremental::IncrementalExecutionMode::FullGroup
+    );
+    assert!(plan.reused_modules.is_empty());
+    assert!(plan
+        .fallback_events
+        .iter()
+        .any(|e| e.reason == crate::incremental::FallbackReason::CacheCorrupted));
+}
+
+#[test]
+fn midplan_fallback_wipes_partial_restored_sidecars_before_fresh_compile() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache_b = dir.path().join("inc-cache-b");
+    let store_b = crate::incremental::IncrementalArtifactStore::new(&cache_b);
+    let contract = two_mod_explicit_contract(dir.path());
+    let spec_texts = vec![
+        "theorem leaf_ok : True := trivial\n".to_string(),
+        "theorem t_ok : True := leaf_ok\n".to_string(),
+    ];
+    let rk = sample_inc_reuse_key_input();
+    let env_key = rk.environment.compute_key().unwrap();
+    let rendered = render_two_mod_preview(dir.path(), &contract, &spec_texts);
+    let model_sha = sha256_bytes(b"olean:Model.lean");
+    let _ = store_fake_cached_module(
+        &store_b,
+        &FakeCachedModule {
+            env_key: &env_key,
+            contract_sha: &contract.contract_sha256,
+            model_sha: &model_sha,
+            module_name: "Solution.Leaf",
+            src_text: &rendered.submodule_files[0].1,
+            olean_rel: "out/Solution/Leaf.olean",
+            extra_sidecars: &[
+                ("out/Solution/Leaf.olean.private", b"midplan-private"),
+                ("out/Solution/Leaf.ilean", b"midplan-ilean"),
+            ],
+        },
+    );
+    let top_rendered = &rendered.submodule_files[1].1;
+    let leaf_olean_sha = sha256_bytes(b"reused-olean-bytes");
+    let top_key = crate::incremental::ModuleArtifactKeyInput {
+        schema: crate::incremental::INCREMENTAL_MODULE_CACHE_SCHEMA.to_string(),
+        environment_key_sha256: env_key,
+        contract_sha256: contract.contract_sha256.clone(),
+        module_name: "Solution.Top".to_string(),
+        module_source_sha256: sha256_bytes(top_rendered.as_bytes()),
+        imported_artifact_sha256s: BTreeMap::from([
+            ("Model".to_string(), model_sha),
+            ("Solution.Leaf".to_string(), leaf_olean_sha),
+        ]),
+    }
+    .compute_key()
+    .unwrap();
+    let stage_top = tempfile::tempdir().unwrap();
+    fs::create_dir_all(stage_top.path().join("out/Solution")).unwrap();
+    fs::write(stage_top.path().join("out/Solution/Top.olean"), b"top-v1").unwrap();
+    let _ = store_b.store_module(
+        &top_key,
+        "Solution.Top",
+        "out/Solution/Top.olean",
+        stage_top.path(),
+    );
+    // Corrupt Top's cached olean so module 0 (Leaf) restores sidecars first, then module 1 falls back.
+    fs::write(
+        cache_b
+            .join("incremental/modules/v1")
+            .join(&top_key)
+            .join("payload/out/Solution/Top.olean"),
+        b"tampered-top-bytes",
+    )
+    .unwrap();
+
+    let lean_no_sidecar = r#"#!/bin/sh
+OUT=""
+SRC=""
+while [ "$#" -gt 0 ]; do
+  if [ "$1" = "-o" ]; then OUT="$2"; shift 2; else SRC="$1"; shift; fi
+done
+if [ "$SRC" = "Solution/Leaf.lean" ]; then
+  if [ -e "out/Solution/Leaf.olean.private" ] || [ -e "out/Solution/Leaf.ilean" ]; then
+    echo "LEAKED_PARTIAL_SIDECAR" >&2
+    exit 1
+  fi
+fi
+mkdir -p "$(dirname "$OUT")"
+printf "olean:%s" "$SRC" > "$OUT"
+if [ "$SRC" = "Challenge.lean" ]; then
+  echo "info: Challenge.lean:5:0: GATE_TYPE_CONSTS t_ok [True]"
+fi
+"#;
+    let export_ok = "#!/bin/sh\necho export_ok\n";
+    let lake_ok = "#!/bin/sh\necho 'Running Lean default kernel on solution'\necho 'Lean default kernel accepts the solution'\necho 'Your solution is okay!'\n";
+    let tc_b = make_fake_comparator_toolchain(dir.path(), lean_no_sidecar, export_ok, lake_ok);
+    let base_g = build_two_mod_graph(&rk.environment.versions, "top-v1");
+    let cand_same = build_two_mod_graph(&rk.environment.versions, "top-v1");
+    let inc_ctx_b = IncrementalComparatorContext {
+        requested_mode: crate::incremental::IncrementalExecutionMode::Incremental,
+        reuse_key_input: &rk,
+        baseline_graph: Some(&base_g),
+        candidate_graph: &cand_same,
+        store: Some(&store_b),
+    };
+    let out_b = run_lake_comparator_incremental(
+        &ComparatorInput {
+            workspace_dir: dir.path(),
+            crate_ns: "demo",
+            prelude_text: "import Std\n",
+            extracted_body: "def f := 1\n",
+            external_imports: &[],
+            spec_texts: &spec_texts,
+            contract: &contract,
+            mode: VerificationMode::Strict,
+            runtime_profile: RuntimeProfile::MinimalPrelude,
+            runtime_inspection: None,
+            compat_adapter_lean: None,
+            toolchain: &tc_b,
+            model_cache: None,
+        },
+        Some(&inc_ctx_b),
+    )
+    .unwrap();
+    assert!(
+        out_b.report.solution_okay,
+        "errors: {:?}",
+        out_b.report.errors
+    );
+    let plan_b = out_b.incremental_plan.as_ref().unwrap();
+    assert_eq!(
+        plan_b.effective_mode,
+        crate::incremental::IncrementalExecutionMode::FullGroup
+    );
+    assert!(plan_b
+        .fallback_events
+        .iter()
+        .any(|e| e.reason == crate::incremental::FallbackReason::CacheCorrupted));
+}
