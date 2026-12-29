@@ -10,6 +10,7 @@ pub mod contract;
 pub mod coverage;
 pub mod diagnostics;
 pub mod extract;
+pub mod incremental;
 pub mod process;
 pub mod runtime;
 pub mod scaffold;
