@@ -3,6 +3,17 @@ use super::*;
 pub(super) fn precheck_raw_manifest_entry_before_read(
     manifest_path: &Path,
 ) -> Result<PathBuf, WorkspacePrepError> {
+    let lex_manifest = resolve_lexical_manifest_path(manifest_path)?;
+    let lex_parent = lex_manifest.parent().ok_or_else(|| {
+        let msg = format!("manifest has no parent: {}", lex_manifest.display());
+        WorkspacePrepError::resolution(Some(lex_manifest.display().to_string()), msg.clone(), msg)
+    })?;
+    check_manifest_ancestors_before_read(&lex_manifest, lex_parent)?;
+    check_file_not_escaping_dir(&lex_manifest, lex_parent, "manifest path")?;
+    canonicalize_manifest_file(&lex_manifest, manifest_path)
+}
+
+fn resolve_lexical_manifest_path(manifest_path: &Path) -> Result<PathBuf, WorkspacePrepError> {
     let abs_manifest = if manifest_path.is_absolute() {
         manifest_path.to_path_buf()
     } else {
@@ -13,7 +24,7 @@ pub(super) fn precheck_raw_manifest_entry_before_read(
             })?
             .join(manifest_path)
     };
-    let lex_manifest = normalize_lexical(&abs_manifest).ok_or_else(|| {
+    normalize_lexical(&abs_manifest).ok_or_else(|| {
         WorkspacePrepError::escape(
             manifest_path.display().to_string(),
             format!(
@@ -21,14 +32,14 @@ pub(super) fn precheck_raw_manifest_entry_before_read(
                 manifest_path.display()
             ),
         )
-    })?;
-    let lex_parent = lex_manifest.parent().ok_or_else(|| {
-        let msg = format!("manifest has no parent: {}", lex_manifest.display());
-        WorkspacePrepError::resolution(Some(lex_manifest.display().to_string()), msg.clone(), msg)
-    })?;
-    check_manifest_ancestors_before_read(&lex_manifest, lex_parent)?;
-    check_file_not_escaping_dir(&lex_manifest, lex_parent, "manifest path")?;
-    let canon = fs::canonicalize(&lex_manifest).map_err(|e| {
+    })
+}
+
+fn canonicalize_manifest_file(
+    lex_manifest: &Path,
+    manifest_path: &Path,
+) -> Result<PathBuf, WorkspacePrepError> {
+    let canon = fs::canonicalize(lex_manifest).map_err(|e| {
         let msg = format!(
             "failed to resolve manifest {}: {e}",
             manifest_path.display()
@@ -49,6 +60,18 @@ pub(super) fn check_manifest_ancestors_before_read(
     lex_manifest: &Path,
     lex_parent: &Path,
 ) -> Result<(), WorkspacePrepError> {
+    check_manifest_parent_symlink(lex_parent)?;
+    let mut anc = lex_parent.parent();
+    while let Some(dir) = anc {
+        if check_ancestor_workspace_boundary(dir, lex_manifest)? {
+            break;
+        }
+        anc = dir.parent();
+    }
+    Ok(())
+}
+
+fn check_manifest_parent_symlink(lex_parent: &Path) -> Result<(), WorkspacePrepError> {
     if let Ok(pm) = fs::symlink_metadata(lex_parent) {
         if pm.file_type().is_symlink() {
             let grand = lex_parent.parent().unwrap_or(lex_parent);
@@ -56,20 +79,23 @@ pub(super) fn check_manifest_ancestors_before_read(
             validate_symlink_stays_inside(lex_parent, &canon_grand, "manifest parent directory")?;
         }
     }
-    let mut anc = lex_parent.parent();
-    while let Some(dir) = anc {
-        let cand = dir.join("Cargo.toml");
-        if is_workspace_toml_candidate(&cand, dir)? {
-            let canon_ws = fs::canonicalize(dir).map_err(|e| {
-                let msg = format!("failed to canonicalize {}: {e}", dir.display());
-                WorkspacePrepError::resolution(Some(dir.display().to_string()), msg.clone(), msg)
-            })?;
-            verify_no_escaping_symlinks_between_lex(dir, &canon_ws, lex_manifest)?;
-            break;
-        }
-        anc = dir.parent();
-    }
     Ok(())
+}
+
+fn check_ancestor_workspace_boundary(
+    dir: &Path,
+    lex_manifest: &Path,
+) -> Result<bool, WorkspacePrepError> {
+    let cand = dir.join("Cargo.toml");
+    if !is_workspace_toml_candidate(&cand, dir)? {
+        return Ok(false);
+    }
+    let canon_ws = fs::canonicalize(dir).map_err(|e| {
+        let msg = format!("failed to canonicalize {}: {e}", dir.display());
+        WorkspacePrepError::resolution(Some(dir.display().to_string()), msg.clone(), msg)
+    })?;
+    verify_no_escaping_symlinks_between_lex(dir, &canon_ws, lex_manifest)?;
+    Ok(true)
 }
 
 pub(super) fn is_workspace_toml_candidate(
@@ -86,17 +112,23 @@ pub(super) fn is_workspace_toml_candidate(
                 msg,
             ))
         }
-        Ok(meta) => {
-            if meta.file_type().is_symlink() {
-                check_file_not_escaping_dir(cand, dir, "enclosing workspace Cargo.toml")?;
-            }
-            if !meta.file_type().is_file() && !meta.file_type().is_symlink() {
-                return Ok(false);
-            }
-            let parsed = read_toml_file(cand)?;
-            Ok(parsed.get("workspace").is_some())
-        }
+        Ok(meta) => inspect_workspace_toml_meta(cand, dir, &meta),
     }
+}
+
+fn inspect_workspace_toml_meta(
+    cand: &Path,
+    dir: &Path,
+    meta: &fs::Metadata,
+) -> Result<bool, WorkspacePrepError> {
+    if meta.file_type().is_symlink() {
+        check_file_not_escaping_dir(cand, dir, "enclosing workspace Cargo.toml")?;
+    }
+    if !meta.file_type().is_file() && !meta.file_type().is_symlink() {
+        return Ok(false);
+    }
+    let parsed = read_toml_file(cand)?;
+    Ok(parsed.get("workspace").is_some())
 }
 
 pub(super) fn check_file_not_escaping_dir(
@@ -136,54 +168,46 @@ pub(super) fn verify_no_escaping_symlinks_between_lex(
     let mut cur = lex_root.to_path_buf();
     for comp in rel.components() {
         cur.push(comp);
-        match fs::symlink_metadata(&cur) {
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-            Err(e) => {
-                let msg = format!("failed to inspect {}: {e}", cur.display());
-                return Err(WorkspacePrepError::resolution(
-                    Some(cur.display().to_string()),
-                    msg.clone(),
-                    msg,
-                ));
-            }
-            Ok(meta) if meta.file_type().is_symlink() => {
-                validate_symlink_stays_inside(&cur, canon_root, "manifest path")?;
-            }
-            Ok(_) => {}
+        if !inspect_lex_component_symlink(&cur, canon_root)? {
+            return Ok(());
         }
     }
     Ok(())
+}
+
+fn inspect_lex_component_symlink(
+    cur: &Path,
+    canon_root: &Path,
+) -> Result<bool, WorkspacePrepError> {
+    match fs::symlink_metadata(cur) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => {
+            let msg = format!("failed to inspect {}: {e}", cur.display());
+            Err(WorkspacePrepError::resolution(
+                Some(cur.display().to_string()),
+                msg.clone(),
+                msg,
+            ))
+        }
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                validate_symlink_stays_inside(cur, canon_root, "manifest path")?;
+            }
+            Ok(true)
+        }
+    }
 }
 
 pub(super) fn locate_workspace_and_target(
     manifest_path: &Path,
     package: Option<&str>,
 ) -> Result<LocatedWorkspace, WorkspacePrepError> {
-    let canon_manifest = precheck_raw_manifest_entry_before_read(manifest_path)?;
-    let (raw_bytes, parsed) = read_toml_file_with_bytes(&canon_manifest)?;
-    let manifest_sha256 = sha256_bytes(&raw_bytes);
-    let manifest_dir = canon_manifest
-        .parent()
-        .ok_or_else(|| {
-            let msg = format!("manifest has no parent: {}", canon_manifest.display());
-            WorkspacePrepError::resolution(
-                Some(canon_manifest.display().to_string()),
-                msg.clone(),
-                msg,
-            )
-        })?
-        .to_path_buf();
-
+    let (canon_manifest, manifest_dir, parsed, manifest_sha256) =
+        load_initial_manifest(manifest_path)?;
     let (ws_root, is_workspace, ws_parsed) =
-        discover_workspace_root(&canon_manifest, &manifest_dir, &parsed)?;
-    verify_no_escaping_symlinks_between(&ws_root, manifest_path)?;
-
-    if let Some(ref ws_toml) = ws_parsed {
-        precheck_workspace_root_toml(&ws_root, ws_toml)?;
-    }
+        discover_and_verify_workspace(manifest_path, &canon_manifest, &manifest_dir, &parsed)?;
     let target_manifest =
         resolve_target_manifest_safe(&ws_root, &canon_manifest, &parsed, package)?;
-
     let (has_lockfile, cargo_lock_sha256) = inspect_lockfile_present(&ws_root)?;
     check_optional_root_files(&ws_root)?;
 
@@ -196,6 +220,39 @@ pub(super) fn locate_workspace_and_target(
         has_lockfile,
         cargo_lock_sha256,
     })
+}
+
+fn load_initial_manifest(
+    manifest_path: &Path,
+) -> Result<(PathBuf, PathBuf, toml::Value, String), WorkspacePrepError> {
+    let canon_manifest = precheck_raw_manifest_entry_before_read(manifest_path)?;
+    let (raw_bytes, parsed) = read_toml_file_with_bytes(&canon_manifest)?;
+    let manifest_sha256 = sha256_bytes(&raw_bytes);
+    let manifest_dir = manifest_parent_dir(&canon_manifest)?;
+    Ok((canon_manifest, manifest_dir, parsed, manifest_sha256))
+}
+
+fn discover_and_verify_workspace(
+    manifest_path: &Path,
+    canon_manifest: &Path,
+    manifest_dir: &Path,
+    parsed: &toml::Value,
+) -> Result<(PathBuf, bool, Option<toml::Value>), WorkspacePrepError> {
+    let (ws_root, is_workspace, ws_parsed) =
+        discover_workspace_root(canon_manifest, manifest_dir, parsed)?;
+    verify_no_escaping_symlinks_between(&ws_root, manifest_path)?;
+    precheck_optional_workspace_toml(&ws_root, ws_parsed.as_ref())?;
+    Ok((ws_root, is_workspace, ws_parsed))
+}
+
+fn precheck_optional_workspace_toml(
+    ws_root: &Path,
+    ws_parsed: Option<&toml::Value>,
+) -> Result<(), WorkspacePrepError> {
+    if let Some(ws_toml) = ws_parsed {
+        precheck_workspace_root_toml(ws_root, ws_toml)?;
+    }
+    Ok(())
 }
 
 pub(super) fn discover_workspace_root(
@@ -231,34 +288,38 @@ pub(super) fn resolve_explicit_package_workspace(
             format!("package.workspace `{ws_rel}` escapes filesystem root"),
         )
     })?;
-    if !manifest_dir.starts_with(&lex_ws) {
-        return Err(WorkspacePrepError::escape(
-            ws_rel,
-            format!(
-                "package.workspace `{ws_rel}` resolves to {} which does not enclose {}",
-                lex_ws.display(),
-                manifest_dir.display()
-            ),
-        ));
-    }
+    ensure_enclosing_workspace_dir(manifest_dir, &lex_ws, ws_rel)?;
     let raw_ws_manifest = lex_ws.join("Cargo.toml");
     check_file_not_escaping_dir(&raw_ws_manifest, &lex_ws, "package.workspace Cargo.toml")?;
     let canon_ws = fs::canonicalize(&lex_ws).map_err(|e| {
         let msg = format!("package.workspace `{ws_rel}` cannot be resolved: {e}");
         WorkspacePrepError::missing_dep(joined.display().to_string(), msg)
     })?;
-    if !manifest_dir.starts_with(&canon_ws) {
+    ensure_enclosing_workspace_dir(manifest_dir, &canon_ws, ws_rel)?;
+    let ws_toml = read_workspace_toml_checked(&canon_ws.join("Cargo.toml"))?;
+    Ok((canon_ws, true, Some(ws_toml)))
+}
+
+fn ensure_enclosing_workspace_dir(
+    manifest_dir: &Path,
+    candidate_ws: &Path,
+    ws_rel: &str,
+) -> Result<(), WorkspacePrepError> {
+    if !manifest_dir.starts_with(candidate_ws) {
         return Err(WorkspacePrepError::escape(
             ws_rel,
             format!(
                 "package.workspace `{ws_rel}` resolves to {} which does not enclose {}",
-                canon_ws.display(),
+                candidate_ws.display(),
                 manifest_dir.display()
             ),
         ));
     }
-    let ws_manifest = canon_ws.join("Cargo.toml");
-    let ws_toml = read_toml_file(&ws_manifest)?;
+    Ok(())
+}
+
+fn read_workspace_toml_checked(ws_manifest: &Path) -> Result<toml::Value, WorkspacePrepError> {
+    let ws_toml = read_toml_file(ws_manifest)?;
     if ws_toml.get("workspace").is_none() {
         let msg = format!(
             "package.workspace `{}` has no [workspace] section",
@@ -270,7 +331,7 @@ pub(super) fn resolve_explicit_package_workspace(
             msg,
         ));
     }
-    Ok((canon_ws, true, Some(ws_toml)))
+    Ok(ws_toml)
 }
 
 pub(super) fn find_enclosing_workspace_checked(
@@ -281,19 +342,28 @@ pub(super) fn find_enclosing_workspace_checked(
     while let Some(dir) = cur {
         let candidate = dir.join("Cargo.toml");
         if is_workspace_toml_candidate(&candidate, dir)? {
-            let parsed = read_toml_file(&candidate)?;
-            let canon_ws = fs::canonicalize(dir).map_err(|e| {
-                let msg = format!("failed to canonicalize {}: {e}", dir.display());
-                WorkspacePrepError::resolution(Some(dir.display().to_string()), msg.clone(), msg)
-            })?;
-            if let Some(ws) = parsed.get("workspace") {
-                if is_dir_in_workspace(&canon_ws, ws, manifest_dir, crate_parsed) {
-                    return Ok(Some((canon_ws, parsed)));
-                }
-            }
-            return Ok(None);
+            return inspect_enclosing_workspace_dir(dir, &candidate, manifest_dir, crate_parsed);
         }
         cur = dir.parent();
+    }
+    Ok(None)
+}
+
+fn inspect_enclosing_workspace_dir(
+    dir: &Path,
+    candidate: &Path,
+    manifest_dir: &Path,
+    crate_parsed: &toml::Value,
+) -> Result<Option<(PathBuf, toml::Value)>, WorkspacePrepError> {
+    let parsed = read_toml_file(candidate)?;
+    let canon_ws = fs::canonicalize(dir).map_err(|e| {
+        let msg = format!("failed to canonicalize {}: {e}", dir.display());
+        WorkspacePrepError::resolution(Some(dir.display().to_string()), msg.clone(), msg)
+    })?;
+    if let Some(ws) = parsed.get("workspace") {
+        if is_dir_in_workspace(&canon_ws, ws, manifest_dir, crate_parsed) {
+            return Ok(Some((canon_ws, parsed)));
+        }
     }
     Ok(None)
 }
@@ -308,46 +378,59 @@ pub(super) fn is_dir_in_workspace(
         return false;
     };
     let rel_str = rel.to_string_lossy().replace('\\', "/");
-    if let Some(excludes) = ws_table.get("exclude").and_then(toml::Value::as_array) {
-        for ex in excludes.iter().filter_map(toml::Value::as_str) {
-            if glob_matches_rel(ex, &rel_str) {
-                return false;
-            }
-        }
+    if array_globs_match(ws_table.get("exclude"), &rel_str) {
+        return false;
     }
-    if let Some(members) = ws_table.get("members").and_then(toml::Value::as_array) {
-        for m in members.iter().filter_map(toml::Value::as_str) {
-            if glob_matches_rel(m, &rel_str) {
-                return true;
-            }
-        }
+    if array_globs_match(ws_table.get("members"), &rel_str) {
+        return true;
     }
     manifest_uses_workspace_or_parent_dep(crate_parsed)
 }
 
+fn array_globs_match(val: Option<&toml::Value>, rel_str: &str) -> bool {
+    let Some(arr) = val.and_then(toml::Value::as_array) else {
+        return false;
+    };
+    arr.iter()
+        .filter_map(toml::Value::as_str)
+        .any(|pat| glob_matches_rel(pat, rel_str))
+}
+
 pub(super) fn manifest_uses_workspace_or_parent_dep(parsed: &toml::Value) -> bool {
-    if let Some(pkg) = parsed.get("package").and_then(toml::Value::as_table) {
-        if pkg
-            .values()
-            .any(|v| v.get("workspace").and_then(toml::Value::as_bool) == Some(true))
-        {
-            return true;
-        }
+    if package_uses_workspace_inheritance(parsed) {
+        return true;
     }
     for key in ALL_DEP_SECTIONS {
         if let Some(tbl) = parsed.get(key).and_then(toml::Value::as_table) {
-            for dep in tbl.values() {
-                if dep.get("workspace").and_then(toml::Value::as_bool) == Some(true) {
-                    return true;
-                }
-                if dep
-                    .get("path")
-                    .and_then(toml::Value::as_str)
-                    .is_some_and(|p| p.starts_with(".."))
-                {
-                    return true;
-                }
+            if dep_table_uses_workspace_or_parent(tbl) {
+                return true;
             }
+        }
+    }
+    false
+}
+
+fn package_uses_workspace_inheritance(parsed: &toml::Value) -> bool {
+    parsed
+        .get("package")
+        .and_then(toml::Value::as_table)
+        .is_some_and(|pkg| {
+            pkg.values()
+                .any(|v| v.get("workspace").and_then(toml::Value::as_bool) == Some(true))
+        })
+}
+
+fn dep_table_uses_workspace_or_parent(tbl: &toml::map::Map<String, toml::Value>) -> bool {
+    for dep in tbl.values() {
+        if dep.get("workspace").and_then(toml::Value::as_bool) == Some(true) {
+            return true;
+        }
+        if dep
+            .get("path")
+            .and_then(toml::Value::as_str)
+            .is_some_and(|p| p.starts_with(".."))
+        {
+            return true;
         }
     }
     false
@@ -367,21 +450,23 @@ pub(super) fn inspect_lockfile_present(
                 msg,
             ))
         }
-        Ok(meta) => {
-            if meta.file_type().is_symlink() {
-                validate_symlink_stays_inside(&lock_path, ws_root, "Cargo.lock")?;
-            }
-            let bytes = fs::read(&lock_path).map_err(|e| {
-                let msg = format!("failed to read {}: {e}", lock_path.display());
-                WorkspacePrepError::lockfile(
-                    Some(lock_path.display().to_string()),
-                    msg.clone(),
-                    msg,
-                )
-            })?;
-            Ok((true, Some(sha256_bytes(&bytes))))
-        }
+        Ok(meta) => read_validated_lockfile(&lock_path, ws_root, &meta),
     }
+}
+
+fn read_validated_lockfile(
+    lock_path: &Path,
+    ws_root: &Path,
+    meta: &fs::Metadata,
+) -> Result<(bool, Option<String>), WorkspacePrepError> {
+    if meta.file_type().is_symlink() {
+        validate_symlink_stays_inside(lock_path, ws_root, "Cargo.lock")?;
+    }
+    let bytes = fs::read(lock_path).map_err(|e| {
+        let msg = format!("failed to read {}: {e}", lock_path.display());
+        WorkspacePrepError::lockfile(Some(lock_path.display().to_string()), msg.clone(), msg)
+    })?;
+    Ok((true, Some(sha256_bytes(&bytes))))
 }
 
 pub(super) fn check_optional_root_files(ws_root: &Path) -> Result<(), WorkspacePrepError> {
@@ -392,25 +477,30 @@ pub(super) fn check_optional_root_files(ws_root: &Path) -> Result<(), WorkspaceP
         ".cargo/config.toml",
         ".cargo/config",
     ] {
-        let p = ws_root.join(rel);
-        match fs::symlink_metadata(&p) {
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => {
-                let msg = format!("failed to inspect {}: {e}", p.display());
-                return Err(WorkspacePrepError::resolution(
-                    Some(p.display().to_string()),
-                    msg.clone(),
-                    msg,
-                ));
-            }
-            Ok(meta) => {
-                if meta.file_type().is_symlink() {
-                    validate_symlink_stays_inside(&p, ws_root, rel)?;
-                }
-            }
-        }
+        check_single_optional_root_file(ws_root, rel)?;
     }
     Ok(())
+}
+
+fn check_single_optional_root_file(ws_root: &Path, rel: &str) -> Result<(), WorkspacePrepError> {
+    let p = ws_root.join(rel);
+    match fs::symlink_metadata(&p) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => {
+            let msg = format!("failed to inspect {}: {e}", p.display());
+            Err(WorkspacePrepError::resolution(
+                Some(p.display().to_string()),
+                msg.clone(),
+                msg,
+            ))
+        }
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                validate_symlink_stays_inside(&p, ws_root, rel)?;
+            }
+            Ok(())
+        }
+    }
 }
 
 pub(super) fn precheck_workspace_root_toml(
@@ -419,30 +509,47 @@ pub(super) fn precheck_workspace_root_toml(
 ) -> Result<(), WorkspacePrepError> {
     precheck_patch_and_replace(ws_root, ws_root, ws_toml, None, true)?;
     if let Some(ws) = ws_toml.get("workspace") {
-        if let Some(ws_deps) = ws.get("dependencies").and_then(toml::Value::as_table) {
-            for (name, spec) in ws_deps {
-                if let Some(path_str) = spec.get("path").and_then(toml::Value::as_str) {
-                    let label = format!("workspace.dependencies.{name}");
-                    let dep_dir =
-                        validate_path_within_workspace(ws_root, path_str, ws_root, &label, true)?;
-                    validate_existing_file_inside(&dep_dir.join("Cargo.toml"), ws_root, &label)?;
-                }
-            }
+        precheck_workspace_deps_table(ws_root, ws)?;
+        precheck_workspace_member_lists(ws_root, ws)?;
+    }
+    Ok(())
+}
+
+fn precheck_workspace_deps_table(
+    ws_root: &Path,
+    ws: &toml::Value,
+) -> Result<(), WorkspacePrepError> {
+    let Some(ws_deps) = ws.get("dependencies").and_then(toml::Value::as_table) else {
+        return Ok(());
+    };
+    for (name, spec) in ws_deps {
+        if let Some(path_str) = spec.get("path").and_then(toml::Value::as_str) {
+            let label = format!("workspace.dependencies.{name}");
+            let dep_dir = validate_path_within_workspace(ws_root, path_str, ws_root, &label, true)?;
+            validate_existing_file_inside(&dep_dir.join("Cargo.toml"), ws_root, &label)?;
         }
-        for (key, must_exist) in [
-            ("members", true),
-            ("default-members", true),
-            ("exclude", false),
-        ] {
-            if let Some(arr) = ws.get(key).and_then(toml::Value::as_array) {
-                for item in arr {
-                    let pat = item.as_str().ok_or_else(|| {
-                        let msg = format!("non-string entry in [workspace].{key}");
-                        WorkspacePrepError::resolution(None, msg.clone(), msg)
-                    })?;
-                    validate_member_pattern_within_workspace(ws_root, pat, key, must_exist)?;
-                }
-            }
+    }
+    Ok(())
+}
+
+fn precheck_workspace_member_lists(
+    ws_root: &Path,
+    ws: &toml::Value,
+) -> Result<(), WorkspacePrepError> {
+    for (key, must_exist) in [
+        ("members", true),
+        ("default-members", true),
+        ("exclude", false),
+    ] {
+        let Some(arr) = ws.get(key).and_then(toml::Value::as_array) else {
+            continue;
+        };
+        for item in arr {
+            let pat = item.as_str().ok_or_else(|| {
+                let msg = format!("non-string entry in [workspace].{key}");
+                WorkspacePrepError::resolution(None, msg.clone(), msg)
+            })?;
+            validate_member_pattern_within_workspace(ws_root, pat, key, must_exist)?;
         }
     }
     Ok(())
@@ -455,27 +562,32 @@ pub(super) fn precheck_patch_and_replace(
     mut queue: Option<&mut VecDeque<(PathBuf, bool)>>,
     strict_dep: bool,
 ) -> Result<(), WorkspacePrepError> {
-    if let Some(patch_tbl) = parsed.get("patch").and_then(toml::Value::as_table) {
-        for (source_key, entries) in patch_tbl {
-            let Some(entries_tbl) = entries.as_table() else {
-                continue;
-            };
-            for (pkg_name, spec) in entries_tbl {
-                let label = format!("patch.{source_key}.{pkg_name}");
-                precheck_patch_entry(
-                    manifest_dir,
-                    ws_root,
-                    spec,
-                    &label,
-                    queue.as_deref_mut(),
-                    strict_dep,
-                )?;
-            }
-        }
-    }
-    if let Some(replace_tbl) = parsed.get("replace").and_then(toml::Value::as_table) {
-        for (spec_key, spec) in replace_tbl {
-            let label = format!("replace.{spec_key}");
+    precheck_patch_table(
+        manifest_dir,
+        ws_root,
+        parsed,
+        queue.as_deref_mut(),
+        strict_dep,
+    )?;
+    precheck_replace_table(manifest_dir, ws_root, parsed, queue, strict_dep)
+}
+
+fn precheck_patch_table(
+    manifest_dir: &Path,
+    ws_root: &Path,
+    parsed: &toml::Value,
+    mut queue: Option<&mut VecDeque<(PathBuf, bool)>>,
+    strict_dep: bool,
+) -> Result<(), WorkspacePrepError> {
+    let Some(patch_tbl) = parsed.get("patch").and_then(toml::Value::as_table) else {
+        return Ok(());
+    };
+    for (source_key, entries) in patch_tbl {
+        let Some(entries_tbl) = entries.as_table() else {
+            continue;
+        };
+        for (pkg_name, spec) in entries_tbl {
+            let label = format!("patch.{source_key}.{pkg_name}");
             precheck_patch_entry(
                 manifest_dir,
                 ws_root,
@@ -485,6 +597,30 @@ pub(super) fn precheck_patch_and_replace(
                 strict_dep,
             )?;
         }
+    }
+    Ok(())
+}
+
+fn precheck_replace_table(
+    manifest_dir: &Path,
+    ws_root: &Path,
+    parsed: &toml::Value,
+    mut queue: Option<&mut VecDeque<(PathBuf, bool)>>,
+    strict_dep: bool,
+) -> Result<(), WorkspacePrepError> {
+    let Some(replace_tbl) = parsed.get("replace").and_then(toml::Value::as_table) else {
+        return Ok(());
+    };
+    for (spec_key, spec) in replace_tbl {
+        let label = format!("replace.{spec_key}");
+        precheck_patch_entry(
+            manifest_dir,
+            ws_root,
+            spec,
+            &label,
+            queue.as_deref_mut(),
+            strict_dep,
+        )?;
     }
     Ok(())
 }
@@ -511,243 +647,6 @@ pub(super) fn precheck_patch_entry(
             validate_existing_file_inside(&dep_dir.join("Cargo.toml"), ws_root, label)?;
         if let Some(q) = queue {
             q.push_back((dep_manifest, strict_dep));
-        }
-    }
-    Ok(())
-}
-
-pub(super) fn resolve_target_manifest_safe(
-    ws_root: &Path,
-    canon_manifest: &Path,
-    parsed: &toml::Value,
-    package: Option<&str>,
-) -> Result<PathBuf, WorkspacePrepError> {
-    if let Some(name) = parsed
-        .get("package")
-        .and_then(|p| p.get("name"))
-        .and_then(toml::Value::as_str)
-    {
-        if package.is_none() || package == Some(name) {
-            return Ok(canon_manifest.to_path_buf());
-        }
-        if parsed.get("workspace").is_none() {
-            let wanted = package.unwrap_or_default();
-            let msg =
-                format!("manifest package `{name}` does not match requested package `{wanted}`");
-            return Err(WorkspacePrepError::resolution(
-                Some(canon_manifest.display().to_string()),
-                msg.clone(),
-                msg,
-            ));
-        }
-    }
-    let wanted = package.ok_or_else(|| {
-        let msg = "workspace manifest requires `--package` / `crate.package`".to_string();
-        WorkspacePrepError::resolution(Some(canon_manifest.display().to_string()), msg.clone(), msg)
-    })?;
-    let members = expand_workspace_members(ws_root, parsed)?;
-    for member_dir in members {
-        let cand = member_dir.join("Cargo.toml");
-        let Some(safe_cand) =
-            validate_member_manifest_if_present(&cand, ws_root, "workspace member Cargo.toml")?
-        else {
-            continue;
-        };
-        let m_toml = read_toml_file(&safe_cand)?;
-        let pkg_name = m_toml
-            .get("package")
-            .and_then(|p| p.get("name"))
-            .and_then(toml::Value::as_str);
-        if pkg_name == Some(wanted) {
-            return Ok(safe_cand);
-        }
-    }
-    let msg = format!("package `{wanted}` not found in workspace members");
-    Err(WorkspacePrepError::missing_dep(wanted, msg))
-}
-
-pub(super) fn validate_member_manifest_if_present(
-    cand: &Path,
-    ws_root: &Path,
-    label: &str,
-) -> Result<Option<PathBuf>, WorkspacePrepError> {
-    match fs::symlink_metadata(cand) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(e) => {
-            let msg = format!("failed to inspect {}: {e}", cand.display());
-            Err(WorkspacePrepError::resolution(
-                Some(cand.display().to_string()),
-                msg.clone(),
-                msg,
-            ))
-        }
-        Ok(meta) => {
-            if meta.file_type().is_dir() {
-                return Ok(None);
-            }
-            let canon = validate_existing_file_inside(cand, ws_root, label)?;
-            Ok(Some(canon))
-        }
-    }
-}
-
-pub(super) fn expand_workspace_members(
-    ws_root: &Path,
-    ws_toml: &toml::Value,
-) -> Result<Vec<PathBuf>, WorkspacePrepError> {
-    let Some(members) = ws_toml
-        .get("workspace")
-        .and_then(|w| w.get("members"))
-        .and_then(toml::Value::as_array)
-    else {
-        return Ok(Vec::new());
-    };
-    let mut excludes: Vec<&str> = Vec::new();
-    if let Some(arr) = ws_toml
-        .get("workspace")
-        .and_then(|w| w.get("exclude"))
-        .and_then(toml::Value::as_array)
-    {
-        for item in arr {
-            let ex = item.as_str().ok_or_else(|| {
-                let msg = "non-string entry in [workspace].exclude".to_string();
-                WorkspacePrepError::resolution(None, msg.clone(), msg)
-            })?;
-            validate_member_pattern_within_workspace(ws_root, ex, "exclude", false)?;
-            excludes.push(ex);
-        }
-    }
-    let mut dirs = BTreeSet::new();
-    for item in members {
-        let pat = item.as_str().ok_or_else(|| {
-            let msg = "non-string entry in [workspace].members".to_string();
-            WorkspacePrepError::resolution(None, msg.clone(), msg)
-        })?;
-        expand_member_pattern(ws_root, pat, &excludes, &mut dirs)?;
-    }
-    Ok(dirs.into_iter().collect())
-}
-
-pub(super) fn validate_member_pattern_within_workspace(
-    ws_root: &Path,
-    pat: &str,
-    field: &str,
-    must_exist: bool,
-) -> Result<(), WorkspacePrepError> {
-    if pat.is_empty() || Path::new(pat).is_absolute() {
-        return Err(WorkspacePrepError::escape(
-            pat,
-            format!("[workspace].{field} entry `{pat}` must be a workspace-relative path"),
-        ));
-    }
-    for comp in Path::new(pat).components() {
-        if matches!(
-            comp,
-            Component::ParentDir | Component::RootDir | Component::Prefix(_)
-        ) {
-            return Err(WorkspacePrepError::escape(
-                pat,
-                format!(
-                    "[workspace].{field} entry `{pat}` escapes workspace root {}",
-                    ws_root.display()
-                ),
-            ));
-        }
-    }
-    let label = format!("workspace.{field}");
-    if !pat.contains('*') && !pat.contains('?') {
-        validate_path_within_workspace(ws_root, pat, ws_root, &label, must_exist)?;
-    } else if let Some(prefix) = static_glob_prefix(pat) {
-        validate_path_within_workspace(ws_root, &prefix, ws_root, &label, false)?;
-    }
-    Ok(())
-}
-
-pub(super) fn static_glob_prefix(pat: &str) -> Option<String> {
-    let mut parts = Vec::new();
-    for seg in pat.split('/') {
-        if seg.contains('*') || seg.contains('?') {
-            break;
-        }
-        if !seg.is_empty() {
-            parts.push(seg);
-        }
-    }
-    (!parts.is_empty()).then(|| parts.join("/"))
-}
-
-pub(super) fn expand_member_pattern(
-    ws_root: &Path,
-    pat: &str,
-    excludes: &[&str],
-    out: &mut BTreeSet<PathBuf>,
-) -> Result<(), WorkspacePrepError> {
-    validate_member_pattern_within_workspace(ws_root, pat, "members", true)?;
-    if !pat.contains('*') && !pat.contains('?') {
-        let dir = validate_path_within_workspace(ws_root, pat, ws_root, "workspace.members", true)?;
-        let rel = rel_slash(ws_root, &dir);
-        if !excludes.iter().any(|ex| glob_matches_rel(ex, &rel)) {
-            out.insert(dir);
-        }
-        return Ok(());
-    }
-    let mut candidates = Vec::new();
-    collect_dirs_matching_glob(ws_root, ws_root, pat, &mut candidates)?;
-    for dir in candidates {
-        let rel = rel_slash(ws_root, &dir);
-        if excludes.iter().any(|ex| glob_matches_rel(ex, &rel)) {
-            continue;
-        }
-        if validate_member_manifest_if_present(
-            &dir.join("Cargo.toml"),
-            ws_root,
-            "workspace.members",
-        )?
-        .is_some()
-        {
-            out.insert(dir);
-        }
-    }
-    Ok(())
-}
-
-pub(super) fn collect_dirs_matching_glob(
-    ws_root: &Path,
-    cur: &Path,
-    pat: &str,
-    out: &mut Vec<PathBuf>,
-) -> Result<(), WorkspacePrepError> {
-    let entries = fs::read_dir(cur).map_err(|e| {
-        let msg = format!("failed to read directory {}: {e}", cur.display());
-        WorkspacePrepError::resolution(Some(cur.display().to_string()), msg.clone(), msg)
-    })?;
-    for entry in entries {
-        let entry = entry.map_err(|e| {
-            let msg = format!("failed to read entry under {}: {e}", cur.display());
-            WorkspacePrepError::resolution(Some(cur.display().to_string()), msg.clone(), msg)
-        })?;
-        let name = entry.file_name();
-        let name_str = name.to_string_lossy();
-        if SKIP_DIRS.contains(&name_str.as_ref()) {
-            continue;
-        }
-        let path = entry.path();
-        let ft = entry.file_type().map_err(|e| {
-            let msg = format!("failed to stat {}: {e}", path.display());
-            WorkspacePrepError::resolution(Some(path.display().to_string()), msg.clone(), msg)
-        })?;
-        if ft.is_symlink() {
-            validate_symlink_stays_inside(&path, ws_root, "workspace member glob")?;
-            continue;
-        }
-        if ft.is_dir() {
-            let rel = rel_slash(ws_root, &path);
-            if glob_matches_rel(pat, &rel) {
-                out.push(path.clone());
-            }
-            if glob_could_match_descendant(pat, &rel) {
-                collect_dirs_matching_glob(ws_root, &path, pat, out)?;
-            }
         }
     }
     Ok(())

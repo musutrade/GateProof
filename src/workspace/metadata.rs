@@ -1,5 +1,30 @@
 use super::*;
 
+const LOCKFILE_ERR_PATTERNS: &[&str] = &[
+    "cargo.lock",
+    "needs to be updated",
+    "--locked",
+    "failed to parse lock file",
+];
+
+const FEATURE_ERR_PATTERNS: &[&str] = &[
+    "does not have feature",
+    "does not have these features",
+    "does not contain this feature",
+    "contains this feature",
+    "contains these features",
+    "unknown feature",
+    "cannot specify",
+];
+
+const OFFLINE_DEP_ERR_PATTERNS: &[&str] = &[
+    "no matching package named",
+    "failed to select a version",
+    "offline",
+    "failed to load source for dependency",
+    "attempting to make an http request",
+];
+
 pub(super) struct OfflineMetadataRequest<'a> {
     pub(super) located: &'a LocatedWorkspace,
     pub(super) static_crates: &'a BTreeSet<PathBuf>,
@@ -13,56 +38,17 @@ pub(super) struct OfflineMetadataRequest<'a> {
 pub(super) fn run_offline_metadata(
     req: &OfflineMetadataRequest<'_>,
 ) -> Result<(Value, PathBuf), WorkspacePrepError> {
-    let &OfflineMetadataRequest {
-        located,
-        static_crates,
-        opts,
-        cargo_bin,
-        base_env,
-        temp_root,
-        target_dir,
-    } = req;
-    let (meta_manifest, meta_base_root) = if located.has_lockfile {
-        (located.target_manifest.clone(), located.ws_root.clone())
-    } else {
-        let stage_root = temp_root.join("_meta_stage");
-        stage_lockless_workspace(located, static_crates, &stage_root)?;
-        let rel_target = located
-            .target_manifest
-            .strip_prefix(&located.ws_root)
-            .map_err(|_| {
-                let msg = "target manifest outside workspace root".to_string();
-                WorkspacePrepError::escape(located.target_manifest.display().to_string(), msg)
-            })?;
-        (stage_root.join(rel_target), stage_root)
-    };
-
-    let mut args = vec![
-        "metadata".to_string(),
-        "--format-version".to_string(),
-        "1".to_string(),
-        "--offline".to_string(),
-        "--manifest-path".to_string(),
-        meta_manifest.to_string_lossy().into_owned(),
-    ];
-    if located.has_lockfile {
-        args.push("--locked".to_string());
-    }
-    if opts.no_default_features {
-        args.push("--no-default-features".to_string());
-    }
-    if !opts.features.is_empty() {
-        args.push("--features".to_string());
-        args.push(opts.features.join(","));
-    }
-
-    let env = build_isolated_cargo_env(base_env, temp_root, target_dir, &[]).map_err(|e| {
-        let msg = format!("failed to prepare isolated metadata env: {e}");
-        WorkspacePrepError::resolution(None, msg.clone(), msg)
-    })?;
-
+    let (meta_manifest, meta_base_root) =
+        resolve_metadata_target_root(req.located, req.static_crates, req.temp_root)?;
+    let args = build_metadata_args(&meta_manifest, req.located.has_lockfile, req.opts);
+    let env = build_isolated_cargo_env(req.base_env, req.temp_root, req.target_dir, &[]).map_err(
+        |e| {
+            let msg = format!("failed to prepare isolated metadata env: {e}");
+            WorkspacePrepError::resolution(None, msg.clone(), msg)
+        },
+    )?;
     let out = run_with_clean_env_timeout(
-        cargo_bin,
+        req.cargo_bin,
         &args,
         Some(&meta_base_root),
         &env,
@@ -72,20 +58,64 @@ pub(super) fn run_offline_metadata(
         let msg = format!("failed to invoke `cargo metadata`: {e}");
         WorkspacePrepError::resolution(None, msg.clone(), msg)
     })?;
-
     if out.timed_out || out.exit_code != 0 {
         return Err(classify_cargo_metadata_failure(
             &out.combined(),
             out.exit_code,
-            located.has_lockfile,
+            req.located.has_lockfile,
         ));
     }
-
     let parsed: Value = serde_json::from_str(&out.stdout).map_err(|e| {
         let msg = format!("malformed JSON from `cargo metadata`: {e}");
         WorkspacePrepError::resolution(None, msg.clone(), out.combined())
     })?;
     Ok((parsed, meta_base_root))
+}
+
+fn resolve_metadata_target_root(
+    located: &LocatedWorkspace,
+    static_crates: &BTreeSet<PathBuf>,
+    temp_root: &Path,
+) -> Result<(PathBuf, PathBuf), WorkspacePrepError> {
+    if located.has_lockfile {
+        return Ok((located.target_manifest.clone(), located.ws_root.clone()));
+    }
+    let stage_root = temp_root.join("_meta_stage");
+    stage_lockless_workspace(located, static_crates, &stage_root)?;
+    let rel_target = located
+        .target_manifest
+        .strip_prefix(&located.ws_root)
+        .map_err(|_| {
+            let msg = "target manifest outside workspace root".to_string();
+            WorkspacePrepError::escape(located.target_manifest.display().to_string(), msg)
+        })?;
+    Ok((stage_root.join(rel_target), stage_root))
+}
+
+fn build_metadata_args(
+    meta_manifest: &Path,
+    has_lockfile: bool,
+    opts: &WorkspaceBuildOptions<'_>,
+) -> Vec<String> {
+    let mut args = vec![
+        "metadata".to_string(),
+        "--format-version".to_string(),
+        "1".to_string(),
+        "--offline".to_string(),
+        "--manifest-path".to_string(),
+        meta_manifest.to_string_lossy().into_owned(),
+    ];
+    if has_lockfile {
+        args.push("--locked".to_string());
+    }
+    if opts.no_default_features {
+        args.push("--no-default-features".to_string());
+    }
+    if !opts.features.is_empty() {
+        args.push("--features".to_string());
+        args.push(opts.features.join(","));
+    }
+    args
 }
 
 pub(super) fn stage_lockless_workspace(
@@ -99,13 +129,7 @@ pub(super) fn stage_lockless_workspace(
     })?;
     let mut member_rels = Vec::new();
     for dir in static_crates {
-        let rel = dir.strip_prefix(&located.ws_root).map_err(|_| {
-            WorkspacePrepError::escape(dir.display().to_string(), "crate escapes workspace root")
-        })?;
-        let dst = stage_root.join(rel);
-        copy_crate_dir_safe(dir, dir, &dst, &located.ws_root, None)?;
-        let rel_s = rel.to_string_lossy().replace('\\', "/");
-        if !rel_s.is_empty() {
+        if let Some(rel_s) = stage_single_crate_dir(located, dir, stage_root)? {
             member_rels.push(rel_s);
         }
     }
@@ -123,18 +147,36 @@ pub(super) fn stage_lockless_workspace(
     Ok(())
 }
 
+fn stage_single_crate_dir(
+    located: &LocatedWorkspace,
+    dir: &Path,
+    stage_root: &Path,
+) -> Result<Option<String>, WorkspacePrepError> {
+    let rel = dir.strip_prefix(&located.ws_root).map_err(|_| {
+        WorkspacePrepError::escape(dir.display().to_string(), "crate escapes workspace root")
+    })?;
+    let dst = stage_root.join(rel);
+    copy_crate_dir_safe(dir, dir, &dst, &located.ws_root, None)?;
+    let rel_s = rel.to_string_lossy().replace('\\', "/");
+    Ok((!rel_s.is_empty()).then_some(rel_s))
+}
+
+fn contains_any_pattern(haystack: &str, patterns: &[&str]) -> bool {
+    for &pat in patterns {
+        if haystack.contains(pat) {
+            return true;
+        }
+    }
+    false
+}
+
 pub(super) fn classify_cargo_metadata_failure(
     combined: &str,
     exit_code: i32,
     has_lockfile: bool,
 ) -> WorkspacePrepError {
     let lower = combined.to_ascii_lowercase();
-    if has_lockfile
-        && (lower.contains("cargo.lock")
-            || lower.contains("needs to be updated")
-            || lower.contains("--locked")
-            || lower.contains("failed to parse lock file"))
-    {
+    if has_lockfile && contains_any_pattern(&lower, LOCKFILE_ERR_PATTERNS) {
         return WorkspacePrepError::lockfile(
             Some("Cargo.lock".to_string()),
             format!(
@@ -144,26 +186,14 @@ pub(super) fn classify_cargo_metadata_failure(
         )
         .with_exit_code(Some(exit_code));
     }
-    if lower.contains("does not have feature")
-        || lower.contains("does not have these features")
-        || lower.contains("does not contain this feature")
-        || lower.contains("contains this feature")
-        || lower.contains("contains these features")
-        || lower.contains("unknown feature")
-        || lower.contains("cannot specify")
-    {
+    if contains_any_pattern(&lower, FEATURE_ERR_PATTERNS) {
         return WorkspacePrepError::unsupported_flag(
             format!("invalid or unsupported Cargo feature selection (exit {exit_code})"),
             combined.to_string(),
         )
         .with_exit_code(Some(exit_code));
     }
-    if lower.contains("no matching package named")
-        || lower.contains("failed to select a version")
-        || lower.contains("offline")
-        || lower.contains("failed to load source for dependency")
-        || lower.contains("attempting to make an http request")
-    {
+    if contains_any_pattern(&lower, OFFLINE_DEP_ERR_PATTERNS) {
         return WorkspacePrepError::unsupported_dep(
             None,
             format!("unsupported or offline-unavailable dependency rejected by `cargo metadata --offline` (exit {exit_code})"),
@@ -186,6 +216,37 @@ pub(super) fn resolve_metadata_closure(
     opts: &WorkspaceBuildOptions<'_>,
 ) -> Result<(Vec<MetadataPackage>, Vec<String>, String), WorkspacePrepError> {
     let (meta, meta_base_root) = meta_pair;
+    let (packages_arr, pkg_by_id, node_by_id) = extract_metadata_tables(meta)?;
+    let expected_meta_manifest = resolve_expected_meta_manifest(located, meta_base_root)?;
+    let target_id = find_target_package_id(packages_arr, &expected_meta_manifest)?;
+
+    let (all_ids, mut normal_edges, build_edges) = traverse_closure_graph(&target_id, &node_by_id)?;
+    let mut resolved_pkgs =
+        collect_resolved_packages(located, meta_base_root, &all_ids, &pkg_by_id, &node_by_id)?;
+
+    verify_and_refine_closure_features(
+        located,
+        &target_id,
+        &mut resolved_pkgs,
+        &mut normal_edges,
+        &build_edges,
+        parsed_manifests,
+        opts,
+    )?;
+
+    let extract_dep_ids = topo_sort_normal_deps(&target_id, &normal_edges, &resolved_pkgs)?;
+    Ok((resolved_pkgs, extract_dep_ids, target_id))
+}
+
+type MetadataTables<'a> = (
+    &'a [Value],
+    BTreeMap<String, &'a Value>,
+    BTreeMap<String, &'a Value>,
+);
+
+pub(super) fn extract_metadata_tables(
+    meta: &Value,
+) -> Result<MetadataTables<'_>, WorkspacePrepError> {
     let packages_arr = meta
         .get("packages")
         .and_then(Value::as_array)
@@ -201,16 +262,22 @@ pub(super) fn resolve_metadata_closure(
             let msg = "`cargo metadata` missing `resolve.nodes` array".to_string();
             WorkspacePrepError::resolution(None, msg.clone(), msg)
         })?;
+    let pkg_by_id = index_metadata_values_by_id(packages_arr);
+    let node_by_id = index_metadata_values_by_id(nodes_arr);
+    Ok((packages_arr, pkg_by_id, node_by_id))
+}
 
-    let pkg_by_id: BTreeMap<String, &Value> = packages_arr
+fn index_metadata_values_by_id(items: &[Value]) -> BTreeMap<String, &Value> {
+    items
         .iter()
-        .filter_map(|p| Some((p.get("id")?.as_str()?.to_string(), p)))
-        .collect();
-    let node_by_id: BTreeMap<String, &Value> = nodes_arr
-        .iter()
-        .filter_map(|n| Some((n.get("id")?.as_str()?.to_string(), n)))
-        .collect();
+        .filter_map(|v| Some((v.get("id")?.as_str()?.to_string(), v)))
+        .collect()
+}
 
+fn resolve_expected_meta_manifest(
+    located: &LocatedWorkspace,
+    meta_base_root: &Path,
+) -> Result<PathBuf, WorkspacePrepError> {
     let target_rel = located
         .target_manifest
         .strip_prefix(&located.ws_root)
@@ -220,16 +287,21 @@ pub(super) fn resolve_metadata_closure(
                 "target manifest outside workspace root",
             )
         })?;
-    let expected_meta_manifest =
-        fs::canonicalize(meta_base_root.join(target_rel)).map_err(|e| {
-            let msg = format!("failed to resolve metadata target manifest: {e}");
-            WorkspacePrepError::resolution(None, msg.clone(), msg)
-        })?;
-    let target_id = find_target_package_id(packages_arr, &expected_meta_manifest)?;
+    fs::canonicalize(meta_base_root.join(target_rel)).map_err(|e| {
+        let msg = format!("failed to resolve metadata target manifest: {e}");
+        WorkspacePrepError::resolution(None, msg.clone(), msg)
+    })
+}
 
-    let (all_ids, mut normal_edges, build_edges) = traverse_closure_graph(&target_id, &node_by_id)?;
-    let mut resolved_pkgs = Vec::new();
-    for id in &all_ids {
+fn collect_resolved_packages(
+    located: &LocatedWorkspace,
+    meta_base_root: &Path,
+    all_ids: &BTreeSet<String>,
+    pkg_by_id: &BTreeMap<String, &Value>,
+    node_by_id: &BTreeMap<String, &Value>,
+) -> Result<Vec<MetadataPackage>, WorkspacePrepError> {
+    let mut resolved_pkgs = Vec::with_capacity(all_ids.len());
+    for id in all_ids {
         let pkg_val = pkg_by_id.get(id).ok_or_else(|| {
             let msg = format!("resolved package `{id}` missing from metadata `packages`");
             WorkspacePrepError::resolution(None, msg.clone(), msg)
@@ -245,19 +317,7 @@ pub(super) fn resolve_metadata_closure(
             node_val,
         )?);
     }
-
-    verify_and_refine_closure_features(
-        located,
-        &target_id,
-        &mut resolved_pkgs,
-        &mut normal_edges,
-        &build_edges,
-        parsed_manifests,
-        opts,
-    )?;
-
-    let extract_dep_ids = topo_sort_normal_deps(&target_id, &normal_edges, &resolved_pkgs)?;
-    Ok((resolved_pkgs, extract_dep_ids, target_id))
+    Ok(resolved_pkgs)
 }
 
 pub(super) fn find_target_package_id(
@@ -348,40 +408,79 @@ pub(super) fn verify_and_refine_closure_features(
         ws_parsed,
     )?;
     let active_normal_ids: BTreeSet<String> = normal.feats.keys().cloned().collect();
-    reject_reachable_target_cfg_deps(&active_normal_ids, &manifests, &pkg_by_id)?;
-    verify_unvisited_normal_edges_are_inactive_optional(
-        &active_normal_ids,
-        normal_edges,
-        &normal.enables,
-        &manifests,
-        &pkg_by_id,
-        ws_deps,
-    )?;
-
     let build =
         compute_build_graph_features(&normal, &pkg_id_by_name, &manifests, ws_deps, ws_parsed)?;
     let active_build_ids: BTreeSet<String> = build.feats.keys().cloned().collect();
-    reject_reachable_target_cfg_deps(&active_build_ids, &manifests, &pkg_by_id)?;
-    let edge_audit_ctx = EdgeAuditCtx {
-        manifests: &manifests,
-        pkg_by_id: &pkg_by_id,
-        ws_deps,
-    };
-    verify_unvisited_build_edges_are_inactive_optional(
+
+    audit_closure_feature_edges(
         &active_normal_ids,
         &active_build_ids,
         normal_edges,
         build_edges,
+        &normal,
+        &build,
+        &EdgeAuditCtx {
+            manifests: &manifests,
+            pkg_by_id: &pkg_by_id,
+            ws_deps,
+        },
+    )?;
+    reject_divergent_shared_features(
+        &active_normal_ids,
+        &active_build_ids,
+        &normal,
+        &build,
+        &pkg_by_id,
+    )?;
+    apply_refined_closure_features(
+        pkgs,
+        normal_edges,
+        &active_normal_ids,
+        &active_build_ids,
+        &normal,
+        &build,
+    );
+    Ok(())
+}
+
+fn audit_closure_feature_edges(
+    active_normal_ids: &BTreeSet<String>,
+    active_build_ids: &BTreeSet<String>,
+    normal_edges: &BTreeMap<String, Vec<String>>,
+    build_edges: &BTreeMap<String, Vec<String>>,
+    normal: &GraphFeatures,
+    build: &GraphFeatures,
+    ctx: &EdgeAuditCtx<'_>,
+) -> Result<(), WorkspacePrepError> {
+    reject_reachable_target_cfg_deps(active_normal_ids, ctx.manifests, ctx.pkg_by_id)?;
+    verify_unvisited_normal_edges_are_inactive_optional(
+        active_normal_ids,
+        normal_edges,
+        &normal.enables,
+        ctx.manifests,
+        ctx.pkg_by_id,
+        ctx.ws_deps,
+    )?;
+    reject_reachable_target_cfg_deps(active_build_ids, ctx.manifests, ctx.pkg_by_id)?;
+    verify_unvisited_build_edges_are_inactive_optional(
+        active_normal_ids,
+        active_build_ids,
+        normal_edges,
+        build_edges,
         &normal.enables,
         &build.enables,
-        &edge_audit_ctx,
-    )?;
+        ctx,
+    )
+}
 
-    let shared_ids: BTreeSet<String> = active_normal_ids
-        .intersection(&active_build_ids)
-        .cloned()
-        .collect();
-    for pid in &shared_ids {
+fn reject_divergent_shared_features(
+    active_normal_ids: &BTreeSet<String>,
+    active_build_ids: &BTreeSet<String>,
+    normal: &GraphFeatures,
+    build: &GraphFeatures,
+    pkg_by_id: &BTreeMap<String, String>,
+) -> Result<(), WorkspacePrepError> {
+    for pid in active_normal_ids.intersection(active_build_ids) {
         let n_set = &normal.feats[pid];
         let b_set = &build.feats[pid];
         if n_set != b_set {
@@ -394,7 +493,17 @@ pub(super) fn verify_and_refine_closure_features(
             return Err(WorkspacePrepError::unsupported_flag(msg.clone(), msg));
         }
     }
+    Ok(())
+}
 
+fn apply_refined_closure_features(
+    pkgs: &mut Vec<MetadataPackage>,
+    normal_edges: &mut BTreeMap<String, Vec<String>>,
+    active_normal_ids: &BTreeSet<String>,
+    active_build_ids: &BTreeSet<String>,
+    normal: &GraphFeatures,
+    build: &GraphFeatures,
+) {
     pkgs.retain(|p| active_normal_ids.contains(&p.id) || active_build_ids.contains(&p.id));
     normal_edges.retain(|k, _| active_normal_ids.contains(k));
     for deps in normal_edges.values_mut() {
@@ -409,7 +518,6 @@ pub(super) fn verify_and_refine_closure_features(
         pkg.resolved_features = exact.iter().cloned().collect();
         pkg.resolved_dep_enables = enables.cloned().unwrap_or_default();
     }
-    Ok(())
 }
 
 pub(super) struct EdgeAuditCtx<'a> {
@@ -552,18 +660,43 @@ pub(super) fn is_only_inactive_optional_dep(
         let Some(tbl) = m.get(section).and_then(toml::Value::as_table) else {
             continue;
         };
-        for (dep_key, dep_val) in tbl {
-            if resolve_dep_real_pkg_name(dep_key, dep_val, ws_deps)? != dst_pkg_name {
-                continue;
-            }
-            let is_opt = dep_val.get("optional").and_then(toml::Value::as_bool) == Some(true);
-            if !is_opt || enables.contains(dep_key) {
-                return Ok(false);
-            }
-            found_inactive_opt = true;
+        match check_table_inactive_optional_dep(tbl, dst_pkg_name, enables, ws_deps)? {
+            TableOptionalStatus::ActiveOrRequired => return Ok(false),
+            TableOptionalStatus::InactiveOptional => found_inactive_opt = true,
+            TableOptionalStatus::NotFound => {}
         }
     }
     Ok(found_inactive_opt)
+}
+
+enum TableOptionalStatus {
+    NotFound,
+    InactiveOptional,
+    ActiveOrRequired,
+}
+
+fn check_table_inactive_optional_dep(
+    tbl: &toml::map::Map<String, toml::Value>,
+    dst_pkg_name: &str,
+    enables: &BTreeSet<String>,
+    ws_deps: Option<&toml::map::Map<String, toml::Value>>,
+) -> Result<TableOptionalStatus, WorkspacePrepError> {
+    let mut found = false;
+    for (dep_key, dep_val) in tbl {
+        if resolve_dep_real_pkg_name(dep_key, dep_val, ws_deps)? != dst_pkg_name {
+            continue;
+        }
+        let is_opt = dep_val.get("optional").and_then(toml::Value::as_bool) == Some(true);
+        if !is_opt || enables.contains(dep_key) {
+            return Ok(TableOptionalStatus::ActiveOrRequired);
+        }
+        found = true;
+    }
+    Ok(if found {
+        TableOptionalStatus::InactiveOptional
+    } else {
+        TableOptionalStatus::NotFound
+    })
 }
 
 pub(super) fn load_closure_manifests(
