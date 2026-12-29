@@ -5,7 +5,9 @@ edition = "2021"
 rust-version = "1.88"
 license = "MIT"
 publish = false
-description = "Pure-Rust GateProbes plugin for Rust -> Lean 4 formal verification via cargo-hax, Lean 4 lake comparator, syn+LLBC coverage, and dual-kernel axiom checks"
+repository = "https://github.com/musutrade/GateProof"
+readme = "README.md"
+description = "Formal verification engine for GateHouse: Rust -> Lean 4 extraction via cargo-hax, Lean 4 lake comparator, syn+LLBC coverage, and dual-kernel axiom checks"
 
 [dependencies]
 anyhow = "1.0"

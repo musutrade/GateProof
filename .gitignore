@@ -1,0 +1,7 @@
+/target/
+/.harness-gate/
+/tmp/
+**/*.rs.bk
+*.swp
+*.swo
+.DS_Store

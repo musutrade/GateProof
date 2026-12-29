@@ -1,8 +1,12 @@
-# `gateprobes-rust-lean` (`plugins/rust-lean-formal`)
+# GateProof (`gateprobes-rust-lean`)
 
-Pure-Rust GateProbes plugin that integrates **Rust -> Lean 4** formal verification
-into Harness-Gate Schema v2 workflows (`#![forbid(unsafe_code)]`, zero Python
-runtime dependency).
+Pure-Rust formal verification engine for **GateHouse** that integrates
+**Rust -> Lean 4** extraction, obligation coverage, and dual-kernel proof
+verification into Harness-Gate Schema v2 workflows (`#![forbid(unsafe_code)]`,
+zero Python runtime dependency).
+
+> Migrated with full history from `musutrade/GateProbes` (`plugins/rust-lean-formal`).
+> The CLI binary name remains `gateprobes-rust-lean` for full downstream compatibility.
 
 ## Verification modes
 
