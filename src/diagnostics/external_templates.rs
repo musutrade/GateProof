@@ -279,6 +279,39 @@ pub(super) fn collect_all_lean_files_strict(dir: &Path, out: &mut Vec<PathBuf>) 
     Ok(())
 }
 
+fn advance_pending_external_decl(
+    label: &str,
+    decl_trimmed: &str,
+    pending_kw: &mut Option<(&'static str, usize)>,
+    diags: &mut Vec<StructuredDiagnostic>,
+) {
+    if let Some((_kw, kw_line)) = *pending_kw {
+        if let Some(sym) = first_lean_decl_token(decl_trimmed) {
+            diags.push(external_decl_diag(label, kw_line, sym));
+            *pending_kw = None;
+        }
+    }
+}
+
+fn record_external_decl_start(
+    label: &str,
+    line_num: usize,
+    decl_trimmed: &str,
+    pending_kw: &mut Option<(&'static str, usize)>,
+    diags: &mut Vec<StructuredDiagnostic>,
+) {
+    if pending_kw.is_some() {
+        return;
+    }
+    if let Some((kw, sym_opt)) = parse_external_decl_start(decl_trimmed) {
+        if let Some(sym) = sym_opt {
+            diags.push(external_decl_diag(label, line_num, sym));
+        } else {
+            *pending_kw = Some((kw, line_num));
+        }
+    }
+}
+
 pub(super) fn collect_external_decl_diags(
     label: &str,
     content: &str,
@@ -293,22 +326,8 @@ pub(super) fn collect_external_decl_diags(
         let decl_trimmed = decl_line.trim();
         let raw_trimmed = raw_line.trim();
 
-        if let Some((_kw, kw_line)) = pending_kw {
-            if let Some(sym) = first_lean_decl_token(decl_trimmed) {
-                diags.push(external_decl_diag(label, kw_line, sym));
-                pending_kw = None;
-            }
-        }
-
-        if pending_kw.is_none() {
-            if let Some((kw, sym_opt)) = parse_external_decl_start(decl_trimmed) {
-                if let Some(sym) = sym_opt {
-                    diags.push(external_decl_diag(label, line_num, sym));
-                } else {
-                    pending_kw = Some((kw, line_num));
-                }
-            }
-        }
+        advance_pending_external_decl(label, decl_trimmed, &mut pending_kw, diags);
+        record_external_decl_start(label, line_num, decl_trimmed, &mut pending_kw, diags);
 
         if !raw_trimmed.starts_with("#print axioms") {
             if let Some(hole) = find_hole_keyword(raw_trimmed) {

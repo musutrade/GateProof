@@ -267,21 +267,31 @@ pub(super) fn optional_llbc_table_slice<'a>(
     }
 }
 
+fn try_insert_trait_ref_dedup<'a>(
+    map: &'a serde_json::Map<String, Value>,
+    out: &mut BTreeMap<u64, &'a Value>,
+) {
+    let Some(arr) = map.get("Value").and_then(Value::as_array) else {
+        return;
+    };
+    if arr.len() != 2 {
+        return;
+    }
+    let Some(id) = arr[0].as_u64() else {
+        return;
+    };
+    if arr[1].get("kind").is_some() && arr[1].get("trait_decl_ref").is_some() {
+        out.insert(id, &arr[1]);
+    }
+}
+
 pub(super) fn collect_llbc_trait_ref_dedup_values<'a>(
     val: &'a Value,
     out: &mut BTreeMap<u64, &'a Value>,
 ) {
     match val {
         Value::Object(map) => {
-            if let Some(arr) = map.get("Value").and_then(Value::as_array) {
-                if arr.len() == 2 {
-                    if let Some(id) = arr[0].as_u64() {
-                        if arr[1].get("kind").is_some() && arr[1].get("trait_decl_ref").is_some() {
-                            out.insert(id, &arr[1]);
-                        }
-                    }
-                }
-            }
+            try_insert_trait_ref_dedup(map, out);
             for child in map.values() {
                 collect_llbc_trait_ref_dedup_values(child, out);
             }
@@ -705,20 +715,12 @@ pub(super) fn is_clamp_fun_decl(target: &Value, ctx: &ClampLlbcCtx<'_>) -> bool 
         == Some("clamp")
 }
 
-pub(super) fn verify_static_builtin_ord_clamp_call(
-    call: &RegularClampCall<'_>,
+fn verify_clamp_generics_and_locality(
     target: &Value,
-    tid: usize,
-) -> std::result::Result<NativeClampCallSite, String> {
-    let &RegularClampCall {
-        call_wrap,
-        call_obj,
-        regular,
-        caller,
-        span,
-        ctx,
-    } = call;
-    let target_name = format_llbc_fun_display_name(target);
+    regular: &Value,
+    caller: &str,
+    target_name: &str,
+) -> std::result::Result<(), String> {
     let is_local = target
         .get("item_meta")
         .and_then(|m| m.get("is_local"))
@@ -736,7 +738,24 @@ pub(super) fn verify_static_builtin_ord_clamp_call(
     require_empty_generic_args(
         regular.get("generics"),
         &format!("caller `{caller}` clamp `{target_name}` Regular.generics"),
-    )?;
+    )
+}
+
+pub(super) fn verify_static_builtin_ord_clamp_call(
+    call: &RegularClampCall<'_>,
+    target: &Value,
+    tid: usize,
+) -> std::result::Result<NativeClampCallSite, String> {
+    let &RegularClampCall {
+        call_wrap,
+        call_obj,
+        regular,
+        caller,
+        span,
+        ctx,
+    } = call;
+    let target_name = format_llbc_fun_display_name(target);
+    verify_clamp_generics_and_locality(target, regular, caller, &target_name)?;
     let scalar = verify_clamp_fun_signature(target, caller, &target_name, ctx)?;
     let (impl_id, trait_id, item_id) =
         verify_clamp_fun_src(target, &scalar, caller, &target_name, ctx)?;

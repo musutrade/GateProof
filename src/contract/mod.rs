@@ -157,7 +157,7 @@ pub struct BaselineAudit {
     pub violations: Vec<String>,
 }
 
-pub fn load_formal_contract(path: &Path) -> Result<ResolvedContract> {
+fn parse_and_validate_contract_file(path: &Path) -> Result<(FormalContractFile, String)> {
     let raw = fs::read_to_string(path)
         .with_context(|| format!("failed to read formal contract {}", path.display()))?;
     let parsed: FormalContractFile = toml::from_str(&raw)
@@ -176,29 +176,58 @@ pub fn load_formal_contract(path: &Path) -> Result<ResolvedContract> {
             parsed.mode
         );
     }
+    Ok((parsed, sha256_bytes(raw.as_bytes())))
+}
 
-    let base_dir = infer_contract_base_dir(path);
+struct ValidatedContractDeps {
+    allowed_axioms: BTreeSet<String>,
+    obligations: BTreeMap<String, Vec<String>>,
+    waivers: BTreeMap<String, FunctionWaiver>,
+    prelude: Option<ProtectedFileSnapshot>,
+    helpers: Vec<ProtectedFileSnapshot>,
+    specs: Vec<PathBuf>,
+    runtime: ResolvedRuntimeConfig,
+}
+
+fn resolve_contract_deps(
+    base_dir: &Path,
+    parsed: &FormalContractFile,
+) -> Result<ValidatedContractDeps> {
     let allowed_axioms = resolve_contract_axioms(&parsed.axioms.allowed)?;
     validate_theorems(&parsed.theorems)?;
     let obligations = validate_obligations(&parsed.obligations, &parsed.theorems)?;
     let waivers = validate_waivers(&parsed.waivers, &obligations)?;
-
-    let (manifest, manifest_rel) = resolve_manifest_paths(&base_dir, &parsed.crate_cfg.manifest);
-    let prelude = load_optional_snapshot(&base_dir, parsed.lean.prelude.as_deref())?;
-    let helpers = load_snapshots(&base_dir, &parsed.lean.helpers)?;
-    let specs = resolve_contract_specs(&base_dir, &parsed.lean)?;
+    let prelude = load_optional_snapshot(base_dir, parsed.lean.prelude.as_deref())?;
+    let helpers = load_snapshots(base_dir, &parsed.lean.helpers)?;
+    let specs = resolve_contract_specs(base_dir, &parsed.lean)?;
     let runtime = resolve_runtime_config(
-        &base_dir,
+        base_dir,
         parsed.lean.runtime_profile,
         &parsed.runtime,
         None,
         None,
     )?;
+    Ok(ValidatedContractDeps {
+        allowed_axioms,
+        obligations,
+        waivers,
+        prelude,
+        helpers,
+        specs,
+        runtime,
+    })
+}
+
+pub fn load_formal_contract(path: &Path) -> Result<ResolvedContract> {
+    let (parsed, contract_sha256) = parse_and_validate_contract_file(path)?;
+    let base_dir = infer_contract_base_dir(path);
+    let deps = resolve_contract_deps(&base_dir, &parsed)?;
+    let (manifest, manifest_rel) = resolve_manifest_paths(&base_dir, &parsed.crate_cfg.manifest);
 
     Ok(ResolvedContract {
         contract_path: path.to_path_buf(),
         base_dir,
-        contract_sha256: sha256_bytes(raw.as_bytes()),
+        contract_sha256,
         mode: parsed.mode,
         manifest,
         manifest_rel,
@@ -210,9 +239,9 @@ pub fn load_formal_contract(path: &Path) -> Result<ResolvedContract> {
         include_namespaces: parsed.crate_cfg.include_namespaces,
         charon_args: parsed.crate_cfg.charon_args,
         aeneas_args: parsed.crate_cfg.aeneas_args,
-        prelude,
-        helpers,
-        specs,
+        prelude: deps.prelude,
+        helpers: deps.helpers,
+        specs: deps.specs,
         keep_trait_impls: parsed.lean.keep_trait_impls,
         extract_defs: parsed.lean.extract_defs,
         hax_timeout_secs: parsed
@@ -223,12 +252,12 @@ pub fn load_formal_contract(path: &Path) -> Result<ResolvedContract> {
             .lean
             .lean_timeout_secs
             .unwrap_or(DEFAULT_LEAN_TIMEOUT_SECS),
-        runtime,
-        allowed_axioms,
+        runtime: deps.runtime,
+        allowed_axioms: deps.allowed_axioms,
         coverage: parsed.coverage,
         theorems: parsed.theorems,
-        obligations,
-        waivers,
+        obligations: deps.obligations,
+        waivers: deps.waivers,
     })
 }
 
@@ -400,24 +429,9 @@ pub fn current_unix_secs() -> i64 {
 /// Parse strict RFC3339 timestamps (`YYYY-MM-DDTHH:MM:SSZ` or `±HH:MM`) into UTC Unix seconds.
 pub fn parse_rfc3339_unix_secs(input: &str) -> Result<i64> {
     let s = input.trim();
-    if s.len() < 20 {
-        bail!("timestamp too short");
-    }
-    let bytes = s.as_bytes();
-    if bytes[4] != b'-'
-        || bytes[7] != b'-'
-        || !matches!(bytes[10], b'T' | b't')
-        || bytes[13] != b':'
-        || bytes[16] != b':'
-    {
-        bail!("expected YYYY-MM-DDTHH:MM:SS(Z|±HH:MM)");
-    }
-    let year: i64 = s[0..4].parse()?;
-    let month: u32 = s[5..7].parse()?;
-    let day: u32 = s[8..10].parse()?;
-    let hour: u32 = s[11..13].parse()?;
-    let minute: u32 = s[14..16].parse()?;
-    let second: u32 = s[17..19].parse()?;
+    validate_rfc3339_delimiters(s)?;
+    let (year, month, day) = parse_rfc3339_ymd(s)?;
+    let (hour, minute, second) = parse_rfc3339_hms(s)?;
     validate_calendar_time(year, month, day, hour, minute, second)?;
 
     let tz_part = strip_fractional_seconds(&s[19..])?;
@@ -426,6 +440,27 @@ pub fn parse_rfc3339_unix_secs(input: &str) -> Result<i64> {
     let local_secs =
         days * 86_400 + i64::from(hour) * 3_600 + i64::from(minute) * 60 + i64::from(second);
     Ok(local_secs - tz_offset_secs)
+}
+
+fn validate_rfc3339_delimiters(s: &str) -> Result<()> {
+    if s.len() < 20 {
+        bail!("timestamp too short");
+    }
+    let bytes = s.as_bytes();
+    let date_ok = bytes[4] == b'-' && bytes[7] == b'-';
+    let time_ok = matches!(bytes[10], b'T' | b't') && bytes[13] == b':' && bytes[16] == b':';
+    if !date_ok || !time_ok {
+        bail!("expected YYYY-MM-DDTHH:MM:SS(Z|±HH:MM)");
+    }
+    Ok(())
+}
+
+fn parse_rfc3339_ymd(s: &str) -> Result<(i64, u32, u32)> {
+    Ok((s[0..4].parse()?, s[5..7].parse()?, s[8..10].parse()?))
+}
+
+fn parse_rfc3339_hms(s: &str) -> Result<(u32, u32, u32)> {
+    Ok((s[11..13].parse()?, s[14..16].parse()?, s[17..19].parse()?))
 }
 
 fn validate_calendar_time(
@@ -449,12 +484,16 @@ fn validate_calendar_time(
     Ok(())
 }
 
+fn is_leap_year(year: i64) -> bool {
+    (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0)
+}
+
 fn days_in_month(year: i64, month: u32) -> u32 {
     match month {
         1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
         4 | 6 | 9 | 11 => 30,
         2 => {
-            if (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0) {
+            if is_leap_year(year) {
                 29
             } else {
                 28
@@ -476,6 +515,23 @@ fn strip_fractional_seconds(tail: &str) -> Result<&str> {
     }
 }
 
+fn parse_tz_sign(byte: u8) -> Result<i64> {
+    match byte {
+        b'+' => Ok(1),
+        b'-' => Ok(-1),
+        _ => bail!("invalid timezone sign"),
+    }
+}
+
+fn parse_tz_hm(tz: &str) -> Result<(i64, i64)> {
+    let h: i64 = tz[1..3].parse()?;
+    let m: i64 = tz[4..6].parse()?;
+    if h > 23 || m > 59 {
+        bail!("timezone offset out of range");
+    }
+    Ok((h, m))
+}
+
 fn parse_tz_offset(tz: &str) -> Result<i64> {
     if tz == "Z" || tz == "z" {
         return Ok(0);
@@ -483,16 +539,8 @@ fn parse_tz_offset(tz: &str) -> Result<i64> {
     if tz.len() != 6 || tz.as_bytes()[3] != b':' {
         bail!("invalid timezone offset `{tz}`");
     }
-    let sign = match tz.as_bytes()[0] {
-        b'+' => 1i64,
-        b'-' => -1i64,
-        _ => bail!("invalid timezone sign"),
-    };
-    let h: i64 = tz[1..3].parse()?;
-    let m: i64 = tz[4..6].parse()?;
-    if h > 23 || m > 59 {
-        bail!("timezone offset out of range");
-    }
+    let sign = parse_tz_sign(tz.as_bytes()[0])?;
+    let (h, m) = parse_tz_hm(tz)?;
     Ok(sign * (h * 3_600 + m * 60))
 }
 
