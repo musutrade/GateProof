@@ -89,6 +89,29 @@ pub(super) fn validate_cache_key_hex(
     Ok(())
 }
 
+fn validate_dir_metadata(
+    meta: &fs::Metadata,
+    path: &Path,
+    layer: &'static str,
+) -> Result<(), CacheIntegrityError> {
+    if meta.file_type().is_symlink() {
+        return Err(CacheIntegrityError::new(
+            layer,
+            format!("refusing symlink in cache path {}", path.display()),
+        ));
+    }
+    if !meta.file_type().is_dir() {
+        return Err(CacheIntegrityError::new(
+            layer,
+            format!(
+                "cache path {} exists and is not a directory",
+                path.display()
+            ),
+        ));
+    }
+    Ok(())
+}
+
 pub(super) fn check_existing_dir_no_symlink(
     path: &Path,
     layer: &'static str,
@@ -100,18 +123,7 @@ pub(super) fn check_existing_dir_no_symlink(
             format!("failed to stat {}: {e}", path.display()),
         )),
         Ok(meta) => {
-            if meta.file_type().is_symlink() {
-                return Err(CacheIntegrityError::new(
-                    layer,
-                    format!("refusing symlink in cache path {}", path.display()),
-                ));
-            }
-            if !meta.file_type().is_dir() {
-                return Err(CacheIntegrityError::new(
-                    layer,
-                    format!("expected directory in cache path {}", path.display()),
-                ));
-            }
+            validate_dir_metadata(&meta, path, layer)?;
             Ok(true)
         }
     }
@@ -123,38 +135,25 @@ pub(super) fn ensure_real_directory(
     create: bool,
 ) -> Result<(), CacheIntegrityError> {
     match fs::symlink_metadata(path) {
-        Ok(meta) => {
-            if meta.file_type().is_symlink() {
-                return Err(CacheIntegrityError::new(
-                    layer,
-                    format!("refusing symlink at cache directory {}", path.display()),
-                ));
-            }
-            if !meta.file_type().is_dir() {
-                return Err(CacheIntegrityError::new(
-                    layer,
-                    format!(
-                        "cache path {} exists and is not a directory",
-                        path.display()
-                    ),
-                ));
-            }
-            Ok(())
-        }
+        Ok(meta) => validate_dir_metadata(&meta, path, layer),
         Err(e) if e.kind() == ErrorKind::NotFound && create => {
-            fs::create_dir_all(path).map_err(|err| {
-                CacheIntegrityError::new(
-                    layer,
-                    format!("failed to create cache directory {}: {err}", path.display()),
-                )
-            })?;
-            ensure_real_directory(path, layer, false)
+            create_and_verify_real_dir(path, layer)
         }
         Err(e) => Err(CacheIntegrityError::new(
             layer,
             format!("cache directory {} unavailable: {e}", path.display()),
         )),
     }
+}
+
+fn create_and_verify_real_dir(path: &Path, layer: &'static str) -> Result<(), CacheIntegrityError> {
+    fs::create_dir_all(path).map_err(|err| {
+        CacheIntegrityError::new(
+            layer,
+            format!("failed to create cache directory {}: {err}", path.display()),
+        )
+    })?;
+    ensure_real_directory(path, layer, false)
 }
 
 pub(super) fn read_and_verify_manifest<T, F>(
@@ -169,6 +168,22 @@ where
     F: FnOnce(&T) -> (&str, &str),
 {
     verify_entry_root_layout(entry_dir, layer)?;
+    let manifest_bytes = read_verified_manifest_bytes(entry_dir, layer)?;
+    let parsed: T = serde_json::from_slice(&manifest_bytes).map_err(|e| {
+        CacheIntegrityError::new(
+            layer,
+            format!("malformed entry.json in {}: {e}", entry_dir.display()),
+        )
+    })?;
+    let (schema, key) = extract_header(&parsed);
+    validate_manifest_header(schema, key, expected_schema, expected_key, layer)?;
+    Ok(parsed)
+}
+
+fn read_verified_manifest_bytes(
+    entry_dir: &Path,
+    layer: &'static str,
+) -> Result<Vec<u8>, CacheIntegrityError> {
     let manifest_bytes = read_regular_file(&entry_dir.join(ENTRY_MANIFEST_NAME), layer)?;
     let sidecar_bytes = read_regular_file(&entry_dir.join(ENTRY_SIDECAR_NAME), layer)?;
     let sidecar_sha = std::str::from_utf8(&sidecar_bytes)
@@ -184,13 +199,16 @@ where
             ),
         ));
     }
-    let parsed: T = serde_json::from_slice(&manifest_bytes).map_err(|e| {
-        CacheIntegrityError::new(
-            layer,
-            format!("malformed entry.json in {}: {e}", entry_dir.display()),
-        )
-    })?;
-    let (schema, key) = extract_header(&parsed);
+    Ok(manifest_bytes)
+}
+
+fn validate_manifest_header(
+    schema: &str,
+    key: &str,
+    expected_schema: &str,
+    expected_key: &str,
+    layer: &'static str,
+) -> Result<(), CacheIntegrityError> {
     if schema != expected_schema {
         return Err(CacheIntegrityError::new(
             layer,
@@ -203,7 +221,7 @@ where
             format!("cache entry key `{key}` does not match requested key `{expected_key}`"),
         ));
     }
-    Ok(parsed)
+    Ok(())
 }
 
 pub(super) fn verify_entry_root_layout(
@@ -221,25 +239,7 @@ pub(super) fn verify_entry_root_layout(
         let entry = entry.map_err(|e| {
             CacheIntegrityError::new(layer, format!("failed to inspect cache entry child: {e}"))
         })?;
-        let name = os_name_strict(entry.file_name().as_os_str(), layer)?;
-        let meta = fs::symlink_metadata(entry.path()).map_err(|e| {
-            CacheIntegrityError::new(layer, format!("stat {}: {e}", entry.path().display()))
-        })?;
-        if meta.file_type().is_symlink() {
-            return Err(CacheIntegrityError::new(
-                layer,
-                format!(
-                    "symlink forbidden in cache entry: {}",
-                    entry.path().display()
-                ),
-            ));
-        }
-        if !names.insert(name.clone()) {
-            return Err(CacheIntegrityError::new(
-                layer,
-                format!("duplicate entry root name `{name}` in cache entry"),
-            ));
-        }
+        record_entry_root_child(&entry, layer, &mut names)?;
     }
     let expected: BTreeSet<String> = [ENTRY_MANIFEST_NAME, ENTRY_SIDECAR_NAME, ENTRY_PAYLOAD_DIR]
         .into_iter()
@@ -254,6 +254,33 @@ pub(super) fn verify_entry_root_layout(
                 names,
                 expected
             ),
+        ));
+    }
+    Ok(())
+}
+
+fn record_entry_root_child(
+    entry: &fs::DirEntry,
+    layer: &'static str,
+    names: &mut BTreeSet<String>,
+) -> Result<(), CacheIntegrityError> {
+    let name = os_name_strict(entry.file_name().as_os_str(), layer)?;
+    let meta = fs::symlink_metadata(entry.path()).map_err(|e| {
+        CacheIntegrityError::new(layer, format!("stat {}: {e}", entry.path().display()))
+    })?;
+    if meta.file_type().is_symlink() {
+        return Err(CacheIntegrityError::new(
+            layer,
+            format!(
+                "symlink forbidden in cache entry: {}",
+                entry.path().display()
+            ),
+        ));
+    }
+    if !names.insert(name.clone()) {
+        return Err(CacheIntegrityError::new(
+            layer,
+            format!("duplicate entry root name `{name}` in cache entry"),
         ));
     }
     Ok(())
@@ -304,6 +331,38 @@ pub(super) fn verify_and_read_payload_files(
     Ok(out)
 }
 
+enum CacheEntryKind {
+    Dir,
+    File,
+}
+
+fn classify_cache_entry_type(
+    path: &Path,
+    layer: &'static str,
+) -> Result<CacheEntryKind, CacheIntegrityError> {
+    let meta = fs::symlink_metadata(path)
+        .map_err(|e| CacheIntegrityError::new(layer, format!("stat {}: {e}", path.display())))?;
+    if meta.file_type().is_symlink() {
+        return Err(CacheIntegrityError::new(
+            layer,
+            format!("symlink forbidden in cache payload: {}", path.display()),
+        ));
+    }
+    if meta.file_type().is_dir() {
+        Ok(CacheEntryKind::Dir)
+    } else if meta.file_type().is_file() {
+        Ok(CacheEntryKind::File)
+    } else {
+        Err(CacheIntegrityError::new(
+            layer,
+            format!(
+                "non-regular file forbidden in cache payload: {}",
+                path.display()
+            ),
+        ))
+    }
+}
+
 pub(super) fn collect_regular_rel_paths(
     root: &Path,
     cur: &Path,
@@ -316,20 +375,22 @@ pub(super) fn collect_regular_rel_paths(
     for entry in entries {
         let entry = entry
             .map_err(|e| CacheIntegrityError::new(layer, format!("read payload entry: {e}")))?;
-        let _ = os_name_strict(entry.file_name().as_os_str(), layer)?;
-        let path = entry.path();
-        let meta = fs::symlink_metadata(&path).map_err(|e| {
-            CacheIntegrityError::new(layer, format!("stat payload {}: {e}", path.display()))
-        })?;
-        if meta.file_type().is_symlink() {
-            return Err(CacheIntegrityError::new(
-                layer,
-                format!("symlink forbidden in cache payload: {}", path.display()),
-            ));
-        }
-        if meta.file_type().is_dir() {
-            collect_regular_rel_paths(root, &path, layer, out)?;
-        } else if meta.file_type().is_file() {
+        collect_regular_rel_entry(root, &entry, layer, out)?;
+    }
+    Ok(())
+}
+
+fn collect_regular_rel_entry(
+    root: &Path,
+    entry: &fs::DirEntry,
+    layer: &'static str,
+    out: &mut BTreeSet<String>,
+) -> Result<(), CacheIntegrityError> {
+    let _ = os_name_strict(entry.file_name().as_os_str(), layer)?;
+    let path = entry.path();
+    match classify_cache_entry_type(&path, layer)? {
+        CacheEntryKind::Dir => collect_regular_rel_paths(root, &path, layer, out),
+        CacheEntryKind::File => {
             let rel = rel_path_strict(root, &path, layer)?;
             if !out.insert(rel.clone()) {
                 return Err(CacheIntegrityError::new(
@@ -337,17 +398,9 @@ pub(super) fn collect_regular_rel_paths(
                     format!("duplicate normalized payload path `{rel}`"),
                 ));
             }
-        } else {
-            return Err(CacheIntegrityError::new(
-                layer,
-                format!(
-                    "non-regular file forbidden in cache payload: {}",
-                    path.display()
-                ),
-            ));
+            Ok(())
         }
     }
-    Ok(())
 }
 
 pub(super) fn copy_dir_and_hash(
@@ -368,55 +421,59 @@ pub(super) fn copy_dir_and_hash(
         let entry = entry
             .map_err(|e| CacheIntegrityError::new(layer, format!("read extract entry: {e}")))?;
         let path = entry.path();
-        let meta = fs::symlink_metadata(&path).map_err(|e| {
-            CacheIntegrityError::new(layer, format!("stat {}: {e}", path.display()))
-        })?;
-        if meta.file_type().is_symlink() {
-            return Err(CacheIntegrityError::new(
-                layer,
-                format!("refusing to cache symlink {}", path.display()),
-            ));
-        }
-        if meta.file_type().is_dir() {
-            copy_dir_and_hash(src_root, &path, dst_root, slot_prefix, layer, files)?;
-        } else if meta.file_type().is_file() {
-            let rel = rel_path_strict(src_root, &path, layer)?;
-            if !is_allowed_extract_artifact_subpath(&rel) {
-                continue;
+        match classify_cache_entry_type(&path, layer)? {
+            CacheEntryKind::Dir => {
+                copy_dir_and_hash(src_root, &path, dst_root, slot_prefix, layer, files)?;
             }
-            let bytes = fs::read(&path).map_err(|e| {
-                CacheIntegrityError::new(layer, format!("read {}: {e}", path.display()))
-            })?;
-            let dst = dst_root.join(&rel);
-            if let Some(parent) = dst.parent() {
-                fs::create_dir_all(parent).map_err(|e| {
-                    CacheIntegrityError::new(layer, format!("create staging dir: {e}"))
-                })?;
+            CacheEntryKind::File => {
+                stage_extract_file(src_root, &path, dst_root, slot_prefix, layer, files)?;
             }
-            fs::write(&dst, &bytes).map_err(|e| {
-                CacheIntegrityError::new(
-                    layer,
-                    format!("write staging file {}: {e}", dst.display()),
-                )
-            })?;
-            let full_key = format!("{slot_prefix}/{rel}");
-            if files
-                .insert(full_key.clone(), sha256_bytes(&bytes))
-                .is_some()
-            {
-                return Err(CacheIntegrityError::new(
-                    layer,
-                    format!("duplicate extract payload key `{full_key}`"),
-                ));
-            }
-        } else {
-            return Err(CacheIntegrityError::new(
-                layer,
-                format!("refusing to cache non-regular file {}", path.display()),
-            ));
         }
     }
     Ok(())
+}
+
+fn stage_extract_file(
+    src_root: &Path,
+    path: &Path,
+    dst_root: &Path,
+    slot_prefix: &str,
+    layer: &'static str,
+    files: &mut BTreeMap<String, String>,
+) -> Result<(), CacheIntegrityError> {
+    let rel = rel_path_strict(src_root, path, layer)?;
+    if !is_allowed_extract_artifact_subpath(&rel) {
+        return Ok(());
+    }
+    let bytes = fs::read(path)
+        .map_err(|e| CacheIntegrityError::new(layer, format!("read {}: {e}", path.display())))?;
+    let dst = dst_root.join(&rel);
+    write_staged_file(&dst, &bytes, layer)?;
+    let full_key = format!("{slot_prefix}/{rel}");
+    if files
+        .insert(full_key.clone(), sha256_bytes(&bytes))
+        .is_some()
+    {
+        return Err(CacheIntegrityError::new(
+            layer,
+            format!("duplicate extract payload key `{full_key}`"),
+        ));
+    }
+    Ok(())
+}
+
+fn write_staged_file(
+    dst: &Path,
+    bytes: &[u8],
+    layer: &'static str,
+) -> Result<(), CacheIntegrityError> {
+    if let Some(parent) = dst.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|e| CacheIntegrityError::new(layer, format!("create staging dir: {e}")))?;
+    }
+    fs::write(dst, bytes).map_err(|e| {
+        CacheIntegrityError::new(layer, format!("write staging file {}: {e}", dst.display()))
+    })
 }
 
 pub(super) fn read_regular_file(
@@ -468,10 +525,7 @@ where
 {
     if check_existing_dir_no_symlink(final_dir, layer)? {
         drop(staging);
-        let winner_files = verify_winner(final_dir)?;
-        return Ok(CacheStoreOutcome::VerifiedConcurrentWinner {
-            verified_files: winner_files,
-        });
+        return verify_concurrent_winner(final_dir, verify_winner);
     }
     let staging_path = staging.keep();
     match fs::rename(&staging_path, final_dir) {
@@ -479,22 +533,45 @@ where
             verified_files: staged_files,
         }),
         Err(err) => {
-            let _ = fs::remove_dir_all(&staging_path);
-            if check_existing_dir_no_symlink(final_dir, layer)? {
-                let winner_files = verify_winner(final_dir)?;
-                return Ok(CacheStoreOutcome::VerifiedConcurrentWinner {
-                    verified_files: winner_files,
-                });
-            }
-            Err(CacheIntegrityError::new(
-                layer,
-                format!(
-                    "atomic publish of cache entry {} failed: {err}",
-                    final_dir.display()
-                ),
-            ))
+            handle_publish_rename_error(&staging_path, final_dir, layer, err, verify_winner)
         }
     }
+}
+
+fn verify_concurrent_winner<F>(
+    final_dir: &Path,
+    verify_winner: F,
+) -> Result<CacheStoreOutcome, CacheIntegrityError>
+where
+    F: FnOnce(&Path) -> Result<usize, CacheIntegrityError>,
+{
+    let winner_files = verify_winner(final_dir)?;
+    Ok(CacheStoreOutcome::VerifiedConcurrentWinner {
+        verified_files: winner_files,
+    })
+}
+
+fn handle_publish_rename_error<F>(
+    staging_path: &Path,
+    final_dir: &Path,
+    layer: &'static str,
+    err: std::io::Error,
+    verify_winner: F,
+) -> Result<CacheStoreOutcome, CacheIntegrityError>
+where
+    F: FnOnce(&Path) -> Result<usize, CacheIntegrityError>,
+{
+    let _ = fs::remove_dir_all(staging_path);
+    if check_existing_dir_no_symlink(final_dir, layer)? {
+        return verify_concurrent_winner(final_dir, verify_winner);
+    }
+    Err(CacheIntegrityError::new(
+        layer,
+        format!(
+            "atomic publish of cache entry {} failed: {err}",
+            final_dir.display()
+        ),
+    ))
 }
 
 pub(super) fn os_name_strict(
@@ -555,18 +632,26 @@ pub(super) fn validate_rel_cache_path(
     rel: &str,
     layer: &'static str,
 ) -> Result<(), CacheIntegrityError> {
-    if rel.is_empty()
-        || rel.contains('\0')
-        || rel.contains('\\')
-        || rel.starts_with('/')
-        || rel.ends_with('/')
-        || rel.contains("//")
-    {
+    if has_invalid_rel_syntax(rel) {
         return Err(CacheIntegrityError::new(
             layer,
             format!("invalid relative cache payload path `{rel}`"),
         ));
     }
+    validate_rel_segments(rel, layer)?;
+    validate_rel_components(rel, layer)
+}
+
+fn has_invalid_rel_syntax(rel: &str) -> bool {
+    rel.is_empty()
+        || rel.contains('\0')
+        || rel.contains('\\')
+        || rel.starts_with('/')
+        || rel.ends_with('/')
+        || rel.contains("//")
+}
+
+fn validate_rel_segments(rel: &str, layer: &'static str) -> Result<(), CacheIntegrityError> {
     for seg in rel.split('/') {
         if seg.is_empty() || seg == "." || seg == ".." {
             return Err(CacheIntegrityError::new(
@@ -575,6 +660,10 @@ pub(super) fn validate_rel_cache_path(
             ));
         }
     }
+    Ok(())
+}
+
+fn validate_rel_components(rel: &str, layer: &'static str) -> Result<(), CacheIntegrityError> {
     for comp in Path::new(rel).components() {
         match comp {
             Component::Normal(seg) if !seg.is_empty() => {}

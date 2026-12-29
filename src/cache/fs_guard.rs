@@ -19,6 +19,23 @@ pub(super) fn check_canonical_overlap_labeled(
     Ok(())
 }
 
+pub(super) fn canonicalize_projected_path(
+    existing: &Path,
+    missing: &[OsString],
+    label: &str,
+) -> Result<PathBuf, CacheIntegrityError> {
+    let mut projected = fs::canonicalize(existing).map_err(|e| {
+        CacheIntegrityError::new(
+            "root",
+            format!("failed to canonicalize {label} {}: {e}", existing.display()),
+        )
+    })?;
+    for seg in missing {
+        projected.push(seg);
+    }
+    Ok(projected)
+}
+
 pub(super) fn resolve_forbidden_root_projected(
     forbidden_root: &Path,
     label: &str,
@@ -37,19 +54,8 @@ pub(super) fn resolve_forbidden_root_projected(
             ),
         )
     })?;
-    let mut projected = fs::canonicalize(&existing).map_err(|e| {
-        CacheIntegrityError::new(
-            "root",
-            format!(
-                "failed to canonicalize {label} ancestor {} for cache overlap check: {e}",
-                existing.display()
-            ),
-        )
-    })?;
-    for seg in missing {
-        projected.push(seg);
-    }
-    Ok(projected)
+    let ancestor_label = format!("{label} ancestor");
+    canonicalize_projected_path(&existing, &missing, &ancestor_label)
 }
 
 pub(super) fn absolutize_cache_root(cache_root: &Path) -> Result<PathBuf, CacheIntegrityError> {
@@ -70,44 +76,13 @@ pub(super) fn project_cache_root_before_create(
     let mut in_missing_tail = false;
 
     for comp in abs_root.components() {
-        match comp {
-            Component::Prefix(p) => existing.push(p.as_os_str()),
-            Component::RootDir => existing.push(Component::RootDir.as_os_str()),
-            Component::CurDir => {}
-            Component::ParentDir => {
-                if in_missing_tail {
-                    return Err(CacheIntegrityError::new(
-                        "root",
-                        format!(
-                            "refusing `..` across non-existent directory in cache path {}",
-                            abs_root.display()
-                        ),
-                    ));
-                }
-                if !existing.pop() {
-                    return Err(CacheIntegrityError::new(
-                        "root",
-                        format!(
-                            "cache directory path {} escapes filesystem root",
-                            abs_root.display()
-                        ),
-                    ));
-                }
-            }
-            Component::Normal(seg) => {
-                if in_missing_tail {
-                    missing.push(seg.to_os_string());
-                    continue;
-                }
-                let next = existing.join(seg);
-                if probe_existing_cache_dir_component(&next)? {
-                    existing = next;
-                } else {
-                    in_missing_tail = true;
-                    missing.push(seg.to_os_string());
-                }
-            }
-        }
+        apply_cache_path_component(
+            abs_root,
+            comp,
+            &mut existing,
+            &mut missing,
+            &mut in_missing_tail,
+        )?;
     }
     if existing.as_os_str().is_empty() {
         return Err(CacheIntegrityError::new(
@@ -116,6 +91,71 @@ pub(super) fn project_cache_root_before_create(
         ));
     }
     Ok((existing, missing))
+}
+
+fn apply_cache_path_component(
+    abs_root: &Path,
+    comp: Component<'_>,
+    existing: &mut PathBuf,
+    missing: &mut Vec<OsString>,
+    in_missing_tail: &mut bool,
+) -> Result<(), CacheIntegrityError> {
+    match comp {
+        Component::Prefix(p) => existing.push(p.as_os_str()),
+        Component::RootDir => existing.push(Component::RootDir.as_os_str()),
+        Component::CurDir => {}
+        Component::ParentDir => apply_parent_dir_component(abs_root, existing, *in_missing_tail)?,
+        Component::Normal(seg) => {
+            apply_normal_component(seg, existing, missing, in_missing_tail)?;
+        }
+    }
+    Ok(())
+}
+
+fn apply_parent_dir_component(
+    abs_root: &Path,
+    existing: &mut PathBuf,
+    in_missing_tail: bool,
+) -> Result<(), CacheIntegrityError> {
+    if in_missing_tail {
+        return Err(CacheIntegrityError::new(
+            "root",
+            format!(
+                "refusing `..` across non-existent directory in cache path {}",
+                abs_root.display()
+            ),
+        ));
+    }
+    if !existing.pop() {
+        return Err(CacheIntegrityError::new(
+            "root",
+            format!(
+                "cache directory path {} escapes filesystem root",
+                abs_root.display()
+            ),
+        ));
+    }
+    Ok(())
+}
+
+fn apply_normal_component(
+    seg: &OsStr,
+    existing: &mut PathBuf,
+    missing: &mut Vec<OsString>,
+    in_missing_tail: &mut bool,
+) -> Result<(), CacheIntegrityError> {
+    if *in_missing_tail {
+        missing.push(seg.to_os_string());
+        return Ok(());
+    }
+    let next = existing.join(seg);
+    if probe_existing_cache_dir_component(&next)? {
+        *existing = next;
+    } else {
+        *in_missing_tail = true;
+        missing.push(seg.to_os_string());
+    }
+    Ok(())
 }
 
 pub(super) fn probe_existing_cache_dir_component(path: &Path) -> Result<bool, CacheIntegrityError> {
@@ -242,11 +282,24 @@ pub fn store_extract_cache(
     validate_cache_key_hex(key, "extract")?;
     let (base_dir, staging_root) = prepare_layer_dirs(cache_root, "extract")?;
     let staging = create_staging_dir(&staging_root, key, "extract")?;
-    let payload_root = staging.path().join(ENTRY_PAYLOAD_DIR);
+    let files = stage_extract_slots(slots, staging.path())?;
+    let expected_crates = slots_to_meta(slots);
+    let manifest = build_extract_manifest(key, &expected_crates, extract_output, &files);
+    write_manifest_and_sidecar(staging.path(), &manifest, "extract")?;
+    let final_dir = base_dir.join(key);
+    publish_staging_atomically(staging, &final_dir, "extract", files.len(), |winner_dir| {
+        verify_extract_entry(winner_dir, key, &expected_crates).map(|(_, p)| p.len())
+    })
+}
+
+fn stage_extract_slots(
+    slots: &[ExtractCrateSlot<'_>],
+    staging_path: &Path,
+) -> Result<BTreeMap<String, String>, CacheIntegrityError> {
+    let payload_root = staging_path.join(ENTRY_PAYLOAD_DIR);
     fs::create_dir_all(&payload_root).map_err(|e| {
         CacheIntegrityError::new("extract", format!("create staging payload dir: {e}"))
     })?;
-
     let mut files = BTreeMap::new();
     for slot in slots {
         let lean_src = slot.isolated_dir.join("proofs").join("lean");
@@ -262,23 +315,25 @@ pub fn store_extract_cache(
             )?;
         }
     }
+    Ok(files)
+}
 
-    let expected_crates = slots_to_meta(slots);
-    let manifest = ExtractCacheManifest {
+fn build_extract_manifest(
+    key: &str,
+    expected_crates: &[CachedCrateMeta],
+    extract_output: &CommandOutput,
+    files: &BTreeMap<String, String>,
+) -> ExtractCacheManifest {
+    ExtractCacheManifest {
         schema: EXTRACT_CACHE_SCHEMA.to_string(),
         cache_key: key.to_string(),
-        crates: expected_crates.clone(),
+        crates: expected_crates.to_vec(),
         exit_code: extract_output.exit_code,
         timed_out: false,
         stdout: extract_output.stdout.clone(),
         stderr: extract_output.stderr.clone(),
         files: files.clone(),
-    };
-    write_manifest_and_sidecar(staging.path(), &manifest, "extract")?;
-    let final_dir = base_dir.join(key);
-    publish_staging_atomically(staging, &final_dir, "extract", files.len(), |winner_dir| {
-        verify_extract_entry(winner_dir, key, &expected_crates).map(|(_, p)| p.len())
-    })
+    }
 }
 
 pub fn lookup_model_cache(
@@ -322,11 +377,23 @@ pub fn store_model_cache(
     validate_cache_key_hex(key, "model")?;
     let (base_dir, staging_root) = prepare_layer_dirs(cache_root, "model")?;
     let staging = create_staging_dir(&staging_root, key, "model")?;
-    let payload_root = staging.path().join(ENTRY_PAYLOAD_DIR);
+    let files = stage_model_payload(out_dir, staging.path())?;
+    let manifest = build_model_manifest(key, model_output, &files);
+    write_manifest_and_sidecar(staging.path(), &manifest, "model")?;
+    let final_dir = base_dir.join(key);
+    publish_staging_atomically(staging, &final_dir, "model", files.len(), |winner_dir| {
+        verify_model_entry(winner_dir, key).map(|(_, p)| p.len())
+    })
+}
+
+fn stage_model_payload(
+    out_dir: &Path,
+    staging_path: &Path,
+) -> Result<BTreeMap<String, String>, CacheIntegrityError> {
+    let payload_root = staging_path.join(ENTRY_PAYLOAD_DIR);
     fs::create_dir_all(&payload_root).map_err(|e| {
         CacheIntegrityError::new("model", format!("create model staging payload dir: {e}"))
     })?;
-
     let files = copy_model_outputs_and_hash(out_dir, &payload_root)?;
     if !files.contains_key("Model.olean") {
         return Err(CacheIntegrityError::new(
@@ -334,8 +401,15 @@ pub fn store_model_cache(
             "compiled Model output directory missing `Model.olean`",
         ));
     }
+    Ok(files)
+}
 
-    let manifest = ModelCacheManifest {
+fn build_model_manifest(
+    key: &str,
+    model_output: &CommandOutput,
+    files: &BTreeMap<String, String>,
+) -> ModelCacheManifest {
+    ModelCacheManifest {
         schema: MODEL_CACHE_SCHEMA.to_string(),
         cache_key: key.to_string(),
         exit_code: model_output.exit_code,
@@ -343,12 +417,7 @@ pub fn store_model_cache(
         stdout: model_output.stdout.clone(),
         stderr: model_output.stderr.clone(),
         files: files.clone(),
-    };
-    write_manifest_and_sidecar(staging.path(), &manifest, "model")?;
-    let final_dir = base_dir.join(key);
-    publish_staging_atomically(staging, &final_dir, "model", files.len(), |winner_dir| {
-        verify_model_entry(winner_dir, key).map(|(_, p)| p.len())
-    })
+    }
 }
 
 pub(super) fn is_allowed_model_artifact_rel(rel: &str) -> bool {
@@ -474,33 +543,44 @@ pub(super) fn copy_model_outputs_and_hash(
         let entry = entry.map_err(|e| {
             CacheIntegrityError::new("model", format!("read model out_dir entry: {e}"))
         })?;
-        let name = os_name_strict(entry.file_name().as_os_str(), "model")?;
-        if !is_allowed_model_artifact_rel(&name) {
-            continue;
-        }
-        let src = entry.path();
-        let meta = fs::symlink_metadata(&src).map_err(|e| {
-            CacheIntegrityError::new("model", format!("stat {}: {e}", src.display()))
-        })?;
-        if meta.file_type().is_symlink() || !meta.file_type().is_file() {
-            return Err(CacheIntegrityError::new(
-                "model",
-                format!("unexpected non-regular model artifact {}", src.display()),
-            ));
-        }
-        let bytes = fs::read(&src).map_err(|e| {
-            CacheIntegrityError::new("model", format!("read {}: {e}", src.display()))
-        })?;
-        fs::write(payload_root.join(&name), &bytes)
-            .map_err(|e| CacheIntegrityError::new("model", format!("stage {}: {e}", name)))?;
-        if files.insert(name.clone(), sha256_bytes(&bytes)).is_some() {
-            return Err(CacheIntegrityError::new(
-                "model",
-                format!("duplicate model artifact key `{name}`"),
-            ));
-        }
+        stage_model_output_entry(&entry, payload_root, &mut files)?;
     }
     Ok(files)
+}
+
+fn stage_model_output_entry(
+    entry: &fs::DirEntry,
+    payload_root: &Path,
+    files: &mut BTreeMap<String, String>,
+) -> Result<(), CacheIntegrityError> {
+    let name = os_name_strict(entry.file_name().as_os_str(), "model")?;
+    if !is_allowed_model_artifact_rel(&name) {
+        return Ok(());
+    }
+    let src = entry.path();
+    let bytes = read_regular_model_artifact(&src)?;
+    fs::write(payload_root.join(&name), &bytes)
+        .map_err(|e| CacheIntegrityError::new("model", format!("stage {}: {e}", name)))?;
+    if files.insert(name.clone(), sha256_bytes(&bytes)).is_some() {
+        return Err(CacheIntegrityError::new(
+            "model",
+            format!("duplicate model artifact key `{name}`"),
+        ));
+    }
+    Ok(())
+}
+
+fn read_regular_model_artifact(src: &Path) -> Result<Vec<u8>, CacheIntegrityError> {
+    let meta = fs::symlink_metadata(src)
+        .map_err(|e| CacheIntegrityError::new("model", format!("stat {}: {e}", src.display())))?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+        return Err(CacheIntegrityError::new(
+            "model",
+            format!("unexpected non-regular model artifact {}", src.display()),
+        ));
+    }
+    fs::read(src)
+        .map_err(|e| CacheIntegrityError::new("model", format!("read {}: {e}", src.display())))
 }
 
 pub(super) fn slots_to_meta(slots: &[ExtractCrateSlot<'_>]) -> Vec<CachedCrateMeta> {

@@ -4483,3 +4483,813 @@ fn g4_rework4_canonical_temp_parent_unifies_non_canonical_and_symlink_tmpdir() {
         }
     }
 }
+
+fn write_executable_script(path: &Path, body: &str) {
+    use std::os::unix::fs::PermissionsExt;
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).unwrap();
+    }
+    fs::write(path, body).unwrap();
+    let mut perms = fs::metadata(path).unwrap().permissions();
+    perms.set_mode(0o755);
+    fs::set_permissions(path, perms).unwrap();
+}
+
+fn make_test_verify_config(
+    base: &Path,
+    profile: RuntimeProfile,
+    native_clamp: bool,
+) -> ResolvedVerifyConfig {
+    let mut runtime = crate::runtime::ResolvedRuntimeConfig::for_profile(profile);
+    runtime.native_clamp_adapter = native_clamp;
+    ResolvedVerifyConfig {
+        mode: crate::cli::VerificationMode::Strict,
+        base_dir: base.to_path_buf(),
+        manifest: base.join("Cargo.toml"),
+        package: None,
+        features: Vec::new(),
+        no_default_features: false,
+        cfg: Vec::new(),
+        require_lockfile: false,
+        include_namespaces: None,
+        charon_args: None,
+        aeneas_args: None,
+        prelude: None,
+        helpers: Vec::new(),
+        specs: Vec::new(),
+        required_theorems: Vec::new(),
+        allowed_axioms: BTreeSet::new(),
+        keep_trait_impls: false,
+        extract_defs: Vec::new(),
+        hax_timeout_secs: 30,
+        lean_timeout_secs: 30,
+        runtime,
+        contract: None,
+        baseline_contract: None,
+        require_baseline: false,
+        candidate_config_error: None,
+    }
+}
+
+fn make_test_runtime_inspection(
+    profile: RuntimeProfile,
+    bundle_root: Option<PathBuf>,
+    native_clamp_enabled: bool,
+) -> RuntimeBundleInspection {
+    RuntimeBundleInspection {
+        report: crate::runtime::RuntimeProbeReport {
+            profile,
+            healthy: true,
+            offline_only: true,
+            manifest_schema: None,
+            bundle_dir: bundle_root.as_ref().map(|p| p.display().to_string()),
+            manifest_path: None,
+            manifest_sha256: None,
+            bundle_sha256: None,
+            tool_lock_sha256: None,
+            native_clamp_adapter_enabled: native_clamp_enabled,
+            native_clamp_adapter_id: None,
+            native_clamp_adapter_sha256: None,
+            verified_file_count: None,
+            bundle_digest_ms: None,
+            lean_toolchain: None,
+            declared_packages: BTreeMap::new(),
+            missing_packages: Vec::new(),
+            missing_modules: Vec::new(),
+            probed_modules: BTreeMap::new(),
+            probed_symbols: BTreeMap::new(),
+            import_probe_exit_code: None,
+            import_probe_diagnostic: None,
+            errors: Vec::new(),
+            diagnostics: Vec::new(),
+        },
+        lean_path_entries: Vec::new(),
+        package_dirs: Vec::new(),
+        flat_lib_dir: None,
+        bundle_root,
+        runtime_lib_rel: Some("lib/lean".to_string()),
+    }
+}
+
+fn make_test_toolchain(
+    cargo: Option<PathBuf>,
+    lean: Option<PathBuf>,
+    bwrap: Option<PathBuf>,
+) -> ResolvedToolchain {
+    ResolvedToolchain {
+        tools_dir: None,
+        runtime_bundle: None,
+        tool_lock: None,
+        cache_dir: None,
+        cargo,
+        rustc: None,
+        cargo_hax: None,
+        charon: None,
+        aeneas: None,
+        lean,
+        lake: None,
+        bwrap,
+        nanoda: None,
+        env: BTreeMap::from([("PATH".to_string(), "/usr/bin:/bin".to_string())]),
+        cargo_env: BTreeMap::from([("PATH".to_string(), "/usr/bin:/bin".to_string())]),
+        conflicts: Vec::new(),
+    }
+}
+
+fn make_test_isolated_workspace(with_dep: bool) -> IsolatedWorkspace {
+    let temp = tempfile::tempdir().unwrap();
+    let temp_parent_dir = temp.path().parent().unwrap().to_path_buf();
+    let ws_root = temp.path().join("ws");
+    let crate_dir = ws_root.join("crates").join("app");
+    fs::create_dir_all(crate_dir.join("src")).unwrap();
+    fs::write(
+        crate_dir.join("Cargo.toml"),
+        "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    fs::write(crate_dir.join("src/lib.rs"), "pub fn f() -> i64 { 1 }\n").unwrap();
+    let target_dir = temp.path().join("target");
+    fs::create_dir_all(&target_dir).unwrap();
+
+    let mut extract_deps = Vec::new();
+    let mut packages = Vec::new();
+    if with_dep {
+        let dep_dir = ws_root.join("crates").join("dep_core");
+        fs::create_dir_all(dep_dir.join("src")).unwrap();
+        fs::write(
+            dep_dir.join("Cargo.toml"),
+            "[package]\nname = \"dep-core\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        fs::write(dep_dir.join("src/lib.rs"), "pub fn d() -> i64 { 2 }\n").unwrap();
+        let dep_copy = WorkspacePackageCopy {
+            package_id: "dep-core 0.1.0".to_string(),
+            package_name: "dep-core".to_string(),
+            crate_ident: "dep_core".to_string(),
+            rel_dir: "crates/dep_core".to_string(),
+            source_dir: dep_dir.clone(),
+            isolated_dir: dep_dir,
+            resolved_features: Vec::new(),
+            has_default_feature: true,
+            is_extract_dep: true,
+            is_target: false,
+        };
+        extract_deps.push(dep_copy.clone());
+        packages.push(dep_copy);
+    }
+    packages.push(WorkspacePackageCopy {
+        package_id: "app 0.1.0".to_string(),
+        package_name: "app".to_string(),
+        crate_ident: "app".to_string(),
+        rel_dir: "crates/app".to_string(),
+        source_dir: crate_dir.clone(),
+        isolated_dir: crate_dir.clone(),
+        resolved_features: Vec::new(),
+        has_default_feature: true,
+        is_extract_dep: false,
+        is_target: true,
+    });
+
+    IsolatedWorkspace {
+        _temp: temp,
+        temp_parent_dir,
+        source_workspace_root: ws_root.clone(),
+        source_crate_dir: crate_dir.clone(),
+        workspace_root: ws_root,
+        crate_dir,
+        crate_rel_dir: "crates/app".to_string(),
+        crate_name: "app".to_string(),
+        crate_ident: "app".to_string(),
+        target_dir,
+        is_workspace: with_dep,
+        manifest_sha256: "a".repeat(64),
+        cargo_lock_sha256: None,
+        rust_sources_sha256: BTreeMap::from([("src/lib.rs".to_string(), "b".repeat(64))]),
+        packages,
+        extract_deps,
+        target_resolved_features: Vec::new(),
+        target_has_default_feature: true,
+        resolved_features_by_pkg: BTreeMap::new(),
+        validated_cfgs: Vec::new(),
+    }
+}
+
+fn make_minimal_clamp_llbc_json(crate_ident: &str, signed_ty: &str, zero_calls: bool) -> String {
+    let scalar_json = serde_json::json!({ "Scalar": { "Integer": { "Signed": signed_ty } } });
+    let empty_gen = serde_json::json!({
+        "regions": [], "types": [], "const_generics": [], "trait_refs": []
+    });
+    let empty_params = serde_json::json!({
+        "regions": [], "types": [], "const_generics": [],
+        "trait_clauses": [], "outlives": [], "trait_type_constraints": []
+    });
+    let body = if zero_calls {
+        serde_json::json!({ "Structured": { "body": { "statements": [] } } })
+    } else {
+        serde_json::json!({
+            "Structured": {
+                "body": {
+                    "statements": [{
+                        "span": { "data": { "file_id": 0, "beg": { "line": 2, "col": 4 }, "end": { "line": 2, "col": 18 } } },
+                        "kind": {
+                            "Call": {
+                                "call": {
+                                    "func": { "Regular": { "kind": { "Fun": 1 }, "generics": empty_gen } },
+                                    "args": [
+                                        { "Move": { "kind": { "Local": 1 }, "ty": scalar_json } },
+                                        { "Move": { "kind": { "Local": 2 }, "ty": scalar_json } },
+                                        { "Move": { "kind": { "Local": 3 }, "ty": scalar_json } }
+                                    ]
+                                },
+                                "dest": { "kind": { "Local": 0 }, "ty": scalar_json }
+                            }
+                        }
+                    }]
+                }
+            }
+        })
+    };
+    serde_json::json!({
+        "charon_version": "0.1.333",
+        "has_errors": false,
+        "translated": {
+            "crate_name": crate_ident,
+            "files": [{ "id": 0, "name": { "Local": "src/lib.rs" } }],
+            "type_decls": [],
+            "trait_decls": [{
+                "item_meta": {
+                    "name": [{"Ident": ["core", 0]}, {"Ident": ["cmp", 0]}, {"Ident": ["Ord", 0]}],
+                    "is_local": false
+                },
+                "methods": [{
+                    "kind": { "TraitMethod": [0, 3] },
+                    "skip_binder": {
+                        "name": "clamp",
+                        "signature": {
+                            "inputs": [
+                                { "TypeVar": { "Free": 0 } },
+                                { "TypeVar": { "Free": 0 } },
+                                { "TypeVar": { "Free": 0 } }
+                            ],
+                            "output": { "TypeVar": { "Free": 0 } }
+                        }
+                    }
+                }]
+            }],
+            "trait_impls": [{
+                "item_meta": {
+                    "name": [{"Ident": ["core", 0]}, {"Ident": ["cmp", 0]}, {"Ident": ["impls", 0]}, {"Impl": {"Trait": 0}}],
+                    "is_local": false
+                },
+                "is_negative": false,
+                "is_unsafe": false,
+                "generics": empty_params,
+                "impl_trait": {
+                    "id": 0,
+                    "generics": { "regions": [], "types": [scalar_json], "const_generics": [], "trait_refs": [] }
+                },
+                "methods": [{ "kind": { "TraitMethod": [0, 3] }, "skip_binder": { "id": 1 } }]
+            }],
+            "fun_decls": [
+                {
+                    "item_meta": {
+                        "name": [{"Ident": [crate_ident, 0]}, {"Ident": ["clamp_fn", 0]}],
+                        "is_local": true,
+                        "span": { "data": { "file_id": 0, "beg": { "line": 1, "col": 0 }, "end": { "line": 3, "col": 1 } } }
+                    },
+                    "body": body
+                },
+                {
+                    "item_meta": {
+                        "name": [{"Ident": ["core", 0]}, {"Ident": ["cmp", 0]}, {"Ident": ["impls", 0]}, {"Impl": {"Trait": 0}}, {"Ident": ["clamp", 0]}],
+                        "is_local": false
+                    },
+                    "generics": empty_params,
+                    "signature": {
+                        "is_unsafe": false,
+                        "is_variadic": false,
+                        "inputs": [scalar_json, scalar_json, scalar_json],
+                        "output": scalar_json
+                    },
+                    "src": {
+                        "TraitImpl": {
+                            "impl_ref": { "id": 0, "generics": empty_gen },
+                            "trait_ref": { "id": 0, "generics": { "regions": [], "types": [scalar_json], "const_generics": [], "trait_refs": [] } },
+                            "item_id": 3,
+                            "reuses_default": false
+                        }
+                    },
+                    "body": "Opaque"
+                }
+            ]
+        }
+    })
+    .to_string()
+}
+
+#[test]
+fn run_extraction_and_lean_with_stub_executables_covers_cold_warm_aeneas_and_errors() {
+    let bin_dir = tempfile::tempdir().unwrap();
+    let cache_dir = tempfile::tempdir().unwrap();
+    let invocations_log = bin_dir.path().join("cargo_invocations.log");
+
+    let cargo_stub = bin_dir.path().join("cargo");
+    write_executable_script(
+        &cargo_stub,
+        &format!(
+            "#!/bin/sh\nset -e\necho \"$PWD\" >> \"{}\"\ncrate=$(basename \"$PWD\")\nmkdir -p \"proofs/lean/$crate/Extraction\"\ncat <<EOF > \"proofs/lean/$crate/Extraction/Lib.lean\"\nimport Std\nnamespace $crate\ndef f_$crate : Nat := 42\nend $crate\nEOF\necho \"stub extracted $crate\"\n",
+            invocations_log.display()
+        ),
+    );
+    let lean_stub = bin_dir.path().join("sysroot").join("bin").join("lean");
+    write_executable_script(&lean_stub, "#!/bin/sh\necho \"lean ok: $1\"\n");
+    let bwrap_stub = bin_dir.path().join("bwrap");
+    write_executable_script(&bwrap_stub, "#!/bin/sh\necho \"bwrap ok: $*\"\n");
+
+    let toolchain = make_test_toolchain(
+        Some(cargo_stub.clone()),
+        Some(lean_stub.clone()),
+        Some(bwrap_stub.clone()),
+    );
+    let iso = make_test_isolated_workspace(true);
+    let cfg = make_test_verify_config(&iso.workspace_root, RuntimeProfile::MinimalPrelude, false);
+    let rt_insp = make_test_runtime_inspection(RuntimeProfile::MinimalPrelude, None, false);
+    let helpers = vec!["def helper_one : Nat := 1".to_string()];
+    let specs = vec![
+        "theorem t1 : True := trivial".to_string(),
+        "   ".to_string(),
+    ];
+    let sources = LeanSourceBundle {
+        prelude_text: DEFAULT_PRELUDE,
+        helper_texts: &helpers,
+        spec_texts: &specs,
+    };
+    let key = "1".repeat(64);
+    let cache_ctx = ExtractCacheContext {
+        cache_root: cache_dir.path(),
+        cache_key: &key,
+    };
+
+    // 1. Cold run with cache -> runs dep + target, publishes cache, runs lean directly.
+    let res = run_extraction_and_lean_with_cache(
+        &iso,
+        &cfg,
+        &toolchain,
+        &rt_insp,
+        &sources,
+        Some(cache_ctx),
+    )
+    .unwrap();
+    assert!(res.assembly_error.is_none());
+    assert!(res
+        .extracted_lean
+        .as_deref()
+        .unwrap()
+        .contains("f_dep_core"));
+    assert!(res.extracted_lean.as_deref().unwrap().contains("f_app"));
+    assert!(res.model_lean.as_deref().unwrap().contains("helper_one"));
+    assert_eq!(res.lean_output.as_ref().unwrap().exit_code, 0);
+    assert_eq!(res.cache_report.status, "miss");
+    assert_eq!(res.cache_report.stored, Some(true));
+    assert!(iso.crate_dir.join("Verify.lean").is_file());
+    let log_after_cold = fs::read_to_string(&invocations_log).unwrap();
+    assert_eq!(log_after_cold.lines().count(), 2);
+
+    // 2. Warm run into fresh isolated workspace -> cache hit, cargo stub NOT invoked again!
+    let iso_warm = make_test_isolated_workspace(true);
+    let warm = run_extraction_and_lean_with_cache(
+        &iso_warm,
+        &cfg,
+        &toolchain,
+        &rt_insp,
+        &sources,
+        Some(cache_ctx),
+    )
+    .unwrap();
+    assert_eq!(warm.cache_report.status, "hit");
+    assert_eq!(warm.lean_output.as_ref().unwrap().exit_code, 0);
+    let log_after_warm = fs::read_to_string(&invocations_log).unwrap();
+    assert_eq!(log_after_warm.lines().count(), 2);
+
+    // 3. AeneasCore profile with native_clamp_adapter + verified LLBC + bwrap stub.
+    let iso_aeneas = make_test_isolated_workspace(false);
+    let llbc_dir = iso_aeneas.crate_dir.join("proofs/lean/llbc");
+    fs::create_dir_all(&llbc_dir).unwrap();
+    fs::write(
+        llbc_dir.join("app.llbc"),
+        make_minimal_clamp_llbc_json("app", "I64", false),
+    )
+    .unwrap();
+    let rt_root = bin_dir.path().join("frozen_runtime");
+    fs::create_dir_all(&rt_root).unwrap();
+    let cfg_aeneas =
+        make_test_verify_config(&iso_aeneas.workspace_root, RuntimeProfile::AeneasCore, true);
+    let rt_aeneas = make_test_runtime_inspection(RuntimeProfile::AeneasCore, Some(rt_root), true);
+    let aeneas_res =
+        run_extraction_and_lean(&iso_aeneas, &cfg_aeneas, &toolchain, &rt_aeneas, &sources)
+            .unwrap();
+    assert!(aeneas_res.assembly_error.is_none());
+    assert!(aeneas_res
+        .model_lean
+        .as_deref()
+        .unwrap()
+        .contains(NATIVE_CLAMP_ADAPTER_LEAN.trim()));
+    assert!(aeneas_res
+        .lean_output
+        .as_ref()
+        .unwrap()
+        .stdout
+        .contains("bwrap ok:"));
+
+    // 4. Corrupted cache entry fails closed without running lean.
+    let bad_entry_json = cache_dir
+        .path()
+        .join("extract")
+        .join("v1")
+        .join(&key)
+        .join("entry.json");
+    fs::write(&bad_entry_json, b"corrupted").unwrap();
+    let iso_corrupt = make_test_isolated_workspace(true);
+    let corrupt_res = run_extraction_and_lean_with_cache(
+        &iso_corrupt,
+        &cfg,
+        &toolchain,
+        &rt_insp,
+        &sources,
+        Some(cache_ctx),
+    )
+    .unwrap();
+    assert!(corrupt_res.lean_output.is_none());
+    assert!(corrupt_res.cache_integrity_error.is_some());
+    assert_eq!(corrupt_res.cache_report.status, "corrupted");
+
+    // 5. Failing cargo stub on dep and on target returns ExtractFailed without running lean.
+    let fail_cargo = bin_dir.path().join("cargo_fail");
+    write_executable_script(&fail_cargo, "#!/bin/sh\necho 'hax failed' >&2\nexit 1\n");
+    let fail_tc = make_test_toolchain(Some(fail_cargo), Some(lean_stub), Some(bwrap_stub));
+    let iso_dep_fail = make_test_isolated_workspace(true);
+    let dep_fail_res =
+        run_extraction_and_lean(&iso_dep_fail, &cfg, &fail_tc, &rt_insp, &sources).unwrap();
+    assert!(dep_fail_res.lean_output.is_none());
+    assert_eq!(dep_fail_res.extract_output.exit_code, 1);
+
+    let iso_tgt_fail = make_test_isolated_workspace(false);
+    let tgt_fail_res =
+        run_extraction_and_lean(&iso_tgt_fail, &cfg, &fail_tc, &rt_insp, &sources).unwrap();
+    assert!(tgt_fail_res.lean_output.is_none());
+    assert_eq!(tgt_fail_res.extract_output.exit_code, 1);
+}
+
+#[test]
+fn assemble_workspace_dep_and_target_cover_error_and_collision_paths() {
+    let bin_dir = tempfile::tempdir().unwrap();
+    let ok_cargo = bin_dir.path().join("cargo_noop");
+    write_executable_script(&ok_cargo, "#!/bin/sh\nexit 0\n");
+    let tc = make_test_toolchain(Some(ok_cargo), None, None);
+
+    // 1. Missing extraction dir on workspace dep fails assembly.
+    let iso_missing_dep = make_test_isolated_workspace(true);
+    let cfg = make_test_verify_config(
+        &iso_missing_dep.workspace_root,
+        RuntimeProfile::MinimalPrelude,
+        false,
+    );
+    let r = run_hax_extraction(&iso_missing_dep, &cfg, &tc).unwrap();
+    assert!(r
+        .assembly_error
+        .as_deref()
+        .unwrap()
+        .contains("failed to assemble workspace dependency `dep-core`"));
+
+    // 2. External template axiom in workspace dep fails assembly.
+    let iso_ext_dep = make_test_isolated_workspace(true);
+    let dep_ext = iso_ext_dep.extract_deps[0]
+        .isolated_dir
+        .join("proofs/lean/DepCore/Extraction");
+    fs::create_dir_all(&dep_ext).unwrap();
+    fs::write(dep_ext.join("Lib.lean"), "def dep_ok : Nat := 1\n").unwrap();
+    fs::write(
+        dep_ext.join("FunsExternal_Template.lean"),
+        "axiom unproved_ext : True\n",
+    )
+    .unwrap();
+    let r = run_hax_extraction(&iso_ext_dep, &cfg, &tc).unwrap();
+    assert!(
+        r.assembly_error
+            .as_deref()
+            .unwrap_or("")
+            .contains("unproved external template declarations"),
+        "unexpected assembly_error={:?}, extract_output={:?}",
+        r.assembly_error,
+        r.extract_output
+    );
+    assert!(!r.external_def_diagnostics.is_empty());
+
+    // 3. Cross-crate duplicate FQN between dep and target fails assembly.
+    let iso_dup = make_test_isolated_workspace(true);
+    let dep_dir = iso_dup.extract_deps[0]
+        .isolated_dir
+        .join("proofs/lean/Dep/Extraction");
+    fs::create_dir_all(&dep_dir).unwrap();
+    fs::write(dep_dir.join("Lib.lean"), "def shared_fn : Nat := 1\n").unwrap();
+    let tgt_dir = iso_dup.crate_dir.join("proofs/lean/App/Extraction");
+    fs::create_dir_all(&tgt_dir).unwrap();
+    fs::write(tgt_dir.join("Lib.lean"), "def shared_fn : Nat := 2\n").unwrap();
+    let r = run_hax_extraction(&iso_dup, &cfg, &tc).unwrap();
+    assert!(r
+        .assembly_error
+        .as_deref()
+        .unwrap()
+        .contains("ambiguous cross-crate duplicate Lean declaration `shared_fn`"));
+
+    // 4. Target external template axiom fails assembly.
+    let iso_tgt_ext = make_test_isolated_workspace(false);
+    let tgt_ext = iso_tgt_ext.crate_dir.join("proofs/lean/App/Extraction");
+    fs::create_dir_all(&tgt_ext).unwrap();
+    fs::write(tgt_ext.join("Lib.lean"), "def ok_fn : Nat := 1\n").unwrap();
+    fs::write(
+        tgt_ext.join("FunsExternal_Template.lean"),
+        "axiom tgt_ext : True\n",
+    )
+    .unwrap();
+    let r = run_hax_extraction(&iso_tgt_ext, &cfg, &tc).unwrap();
+    assert!(r.assembly_error.is_some());
+    assert!(!r.external_def_diagnostics.is_empty());
+
+    // 5. Target missing extraction dir fails assembly.
+    let iso_tgt_missing = make_test_isolated_workspace(false);
+    let r = run_hax_extraction(&iso_tgt_missing, &cfg, &tc).unwrap();
+    assert!(r.assembly_error.is_some());
+
+    // 6. Target fails native clamp audit when enabled with zero clamp calls.
+    let iso_clamp_fail = make_test_isolated_workspace(false);
+    let tgt_c = iso_clamp_fail.crate_dir.join("proofs/lean/App/Extraction");
+    fs::create_dir_all(&tgt_c).unwrap();
+    fs::write(tgt_c.join("Lib.lean"), "def f : Nat := 1\n").unwrap();
+    let llbc_dir = iso_clamp_fail.crate_dir.join("proofs/lean/llbc");
+    fs::create_dir_all(&llbc_dir).unwrap();
+    fs::write(
+        llbc_dir.join("app.llbc"),
+        make_minimal_clamp_llbc_json("app", "I64", true),
+    )
+    .unwrap();
+    let cfg_clamp = make_test_verify_config(
+        &iso_clamp_fail.workspace_root,
+        RuntimeProfile::AeneasCore,
+        true,
+    );
+    let r = run_hax_extraction(&iso_clamp_fail, &cfg_clamp, &tc).unwrap();
+    assert!(r
+        .assembly_error
+        .as_deref()
+        .unwrap()
+        .contains("zero verified static i64/u32"));
+    assert!(r.native_clamp_audit.is_some());
+}
+
+#[test]
+fn audit_native_clamp_make_extract_store_report_and_record_cross_crate_fqns() {
+    // 1. make_extract_store_report covers Published, VerifiedConcurrentWinner, Skipped.
+    let key = "2".repeat(64);
+    let ctx = ExtractCacheContext {
+        cache_root: Path::new("/tmp/unused"),
+        cache_key: &key,
+    };
+    let pub_rep =
+        make_extract_store_report(ctx, CacheStoreOutcome::Published { verified_files: 3 }, 10);
+    assert_eq!(pub_rep.stored, Some(true));
+    assert_eq!(pub_rep.verified_files, Some(3));
+    let win_rep = make_extract_store_report(
+        ctx,
+        CacheStoreOutcome::VerifiedConcurrentWinner { verified_files: 2 },
+        11,
+    );
+    assert_eq!(win_rep.stored, Some(false));
+    assert_eq!(win_rep.verified_files, Some(2));
+    let skip_rep = make_extract_store_report(ctx, CacheStoreOutcome::Skipped, 12);
+    assert_eq!(skip_rep.stored, Some(false));
+    assert_eq!(skip_rep.verified_files, None);
+
+    // 2. record_cross_crate_fqns detects duplicate and accepts distinct.
+    let mut seen = BTreeMap::new();
+    let d1 = ExtractedLeanDecl {
+        lean_fqn: "foo.bar".to_string(),
+        module_name: "M".to_string(),
+        rust_doc_path: None,
+        source_file: None,
+        source_line: None,
+        source_col: None,
+    };
+    record_cross_crate_fqns("pkg_a", std::slice::from_ref(&d1), &mut seen).unwrap();
+    let err = record_cross_crate_fqns("pkg_b", &[d1], &mut seen).unwrap_err();
+    assert!(err.to_string().contains("ambiguous cross-crate duplicate"));
+
+    // 3. audit_native_clamp_if_enabled covers disabled, rejected i32, missing LLBC, and verified i64.
+    let iso = make_test_isolated_workspace(false);
+    let cfg_off = make_test_verify_config(&iso.workspace_root, RuntimeProfile::AeneasCore, false);
+    let (rep, err, diags) = audit_native_clamp_if_enabled(&iso, "app", &cfg_off);
+    assert!(rep.is_none() && err.is_none() && diags.is_empty());
+
+    let cfg_on = make_test_verify_config(&iso.workspace_root, RuntimeProfile::AeneasCore, true);
+    // Missing LLBC -> Err branch.
+    let (rep, err, diags) = audit_native_clamp_if_enabled(&iso, "app", &cfg_on);
+    assert!(rep.is_none());
+    assert!(err.unwrap().contains("LLBC verification failed"));
+    assert_eq!(diags.len(), 1);
+
+    // Rejected i32 clamp -> rejected_calls branch.
+    let llbc_dir = iso.crate_dir.join("proofs/lean/llbc");
+    fs::create_dir_all(&llbc_dir).unwrap();
+    fs::write(
+        llbc_dir.join("app.llbc"),
+        make_minimal_clamp_llbc_json("app", "I32", false),
+    )
+    .unwrap();
+    let (rep, err, diags) = audit_native_clamp_if_enabled(&iso, "app", &cfg_on);
+    assert!(rep.is_some());
+    assert!(err.unwrap().contains("rejected disallowed clamp usage"));
+    assert_eq!(diags.len(), 1);
+}
+
+#[test]
+fn collect_rust_sources_normalize_source_files_and_env_summary() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::create_dir_all(dir.path().join("src/sub")).unwrap();
+    fs::create_dir_all(dir.path().join("target")).unwrap();
+    fs::create_dir_all(dir.path().join(".git")).unwrap();
+    fs::create_dir_all(dir.path().join("node_modules")).unwrap();
+    fs::create_dir_all(dir.path().join("proofs/lean")).unwrap();
+    fs::create_dir_all(dir.path().join("proofs/other")).unwrap();
+
+    fs::write(dir.path().join("src/lib.rs"), "pub fn a() {}\n").unwrap();
+    fs::write(dir.path().join("src/sub/mod.rs"), "pub fn b() {}\n").unwrap();
+    fs::write(dir.path().join("src/readme.txt"), "ignored\n").unwrap();
+    fs::write(dir.path().join("target/gen.rs"), "ignored\n").unwrap();
+    fs::write(dir.path().join(".git/hook.rs"), "ignored\n").unwrap();
+    fs::write(dir.path().join("node_modules/pkg.rs"), "ignored\n").unwrap();
+    fs::write(dir.path().join("proofs/lean/gen.rs"), "ignored\n").unwrap();
+    fs::write(dir.path().join("proofs/other/helper.rs"), "pub fn c() {}\n").unwrap();
+
+    let hashes = collect_rust_sources_sha256(dir.path());
+    assert!(hashes.contains_key("src/lib.rs"));
+    assert!(hashes.contains_key("src/sub/mod.rs"));
+    assert!(hashes.contains_key("proofs/other/helper.rs"));
+    assert!(!hashes.contains_key("target/gen.rs"));
+    assert!(!hashes.contains_key(".git/hook.rs"));
+    assert!(!hashes.contains_key("node_modules/pkg.rs"));
+    assert!(!hashes.contains_key("proofs/lean/gen.rs"));
+    assert!(!hashes.contains_key("src/readme.txt"));
+
+    // normalize_module_source_files strips matching crate_rel_dir prefix.
+    let mut mods = BTreeMap::new();
+    mods.insert(
+        "M".to_string(),
+        ParsedLeanModule {
+            name: "M".to_string(),
+            external_imports: Vec::new(),
+            local_imports: Vec::new(),
+            noncomputable_section: false,
+            header_directives: Vec::new(),
+            items: vec![
+                ModuleItem::Directive("open Std".to_string()),
+                ModuleItem::Decl {
+                    text: "def a := 1".to_string(),
+                    short_name: Some("a".to_string()),
+                    fqn: Some("a".to_string()),
+                    rust_doc_path: None,
+                    source_file: Some("crates/app/src/lib.rs".to_string()),
+                    source_line: Some(1),
+                    source_col: Some(0),
+                },
+                ModuleItem::Decl {
+                    text: "def b := 2".to_string(),
+                    short_name: Some("b".to_string()),
+                    fqn: Some("b".to_string()),
+                    rust_doc_path: None,
+                    source_file: Some("other/lib.rs".to_string()),
+                    source_line: Some(2),
+                    source_col: Some(0),
+                },
+            ],
+        },
+    );
+    normalize_module_source_files(&mut mods, "crates/app/");
+    let items = &mods["M"].items;
+    match &items[1] {
+        ModuleItem::Decl { source_file, .. } => {
+            assert_eq!(source_file.as_deref(), Some("src/lib.rs"));
+        }
+        _ => panic!("expected Decl"),
+    }
+    match &items[2] {
+        ModuleItem::Decl { source_file, .. } => {
+            assert_eq!(source_file.as_deref(), Some("other/lib.rs"));
+        }
+        _ => panic!("expected Decl"),
+    }
+
+    // crate_env_summary retains only allowed summary keys.
+    let env = BTreeMap::from([
+        ("XDG_CACHE_HOME".to_string(), "/c".to_string()),
+        ("CARGO_BUILD_JOBS".to_string(), "4".to_string()),
+        ("SECRET_TOKEN".to_string(), "hidden".to_string()),
+    ]);
+    let summary = crate_env_summary(&env);
+    assert_eq!(summary.len(), 2);
+    assert_eq!(
+        summary.get("XDG_CACHE_HOME").map(String::as_str),
+        Some("/c")
+    );
+    assert_eq!(
+        summary.get("CARGO_BUILD_JOBS").map(String::as_str),
+        Some("4")
+    );
+    assert!(!summary.contains_key("SECRET_TOKEN"));
+}
+
+#[test]
+fn lean_parse_and_decl_header_edge_cases_cover_scopes_attrs_comments_and_unnamed() {
+    // 1. is_unnamed_allowed_decl & extract_decl_name & find_decl_header edge cases.
+    assert!(is_unnamed_allowed_decl("instance : Inhabited Nat := ⟨0⟩"));
+    assert!(is_unnamed_allowed_decl("mutual\n  def a := 1\nend"));
+    assert!(!is_unnamed_allowed_decl("def named := 1"));
+    assert!(!is_unnamed_allowed_decl("-- comment only"));
+
+    let multiline_decl = "  -- leading comment\n  /- block\n     comment -/\n  @[simp,\n    reducible]\n  noncomputable def\n    -- mid comment\n    my_fn (x : Nat) : Nat := x";
+    assert_eq!(extract_decl_name(multiline_decl).as_deref(), Some("my_fn"));
+    assert_eq!(extract_decl_name("instance : Foo := bar"), None);
+
+    // 2. update_block_comment_depth with escaped strings, line comments, and nested blocks.
+    assert_eq!(
+        update_block_comment_depth("def s := \"a \\\" /- not comment\"", 0),
+        0
+    );
+    assert_eq!(update_block_comment_depth("def x := 1 -- /- ignored", 0), 0);
+    assert_eq!(update_block_comment_depth("/- outer /- inner -/", 0), 1);
+    assert_eq!(update_block_comment_depth("still in -/ done", 1), 0);
+
+    // 3. Attribute bracket scanner with string escapes and nested brackets.
+    assert_eq!(
+        split_closing_attr_line("foo \"escaped \\\" ]\" [nested]] trailing", 1),
+        (0, Some(" trailing"))
+    );
+    assert_eq!(find_matching_attr_close("a \"x]y\" [b]] rest"), Some(11));
+    assert_eq!(find_matching_attr_close("unclosed [a"), None);
+    assert_eq!(update_attr_bracket_depth("@[a \"\\\"[\" [b]", 0), 1);
+
+    // 4. Scope mismatch errors in parse_lean_module / pop_scope_frame.
+    assert!(parse_lean_module("M", "end Foo\n").is_err());
+    assert!(parse_lean_module("M", "namespace Foo\nend\n").is_err());
+    assert!(parse_lean_module("M", "namespace Foo\nend Bar\n").is_err());
+    assert!(parse_lean_module("M", "section S1\nend S2\n").is_err());
+    assert!(parse_lean_module("M", "namespace   \nend\n").is_err());
+    let valid_sec = parse_lean_module(
+        "M",
+        "section\ndef x := 1\nend\nsection Named\ndef y := 2\nend Named\n",
+    )
+    .unwrap();
+    assert_eq!(valid_sec.items.len(), 6);
+
+    // 5. mutual block with inner block comment + unnamed instance accepted during rendering.
+    let mutual_src = "mutual\n  /- inner\n     comment -/\n  def m1 : Nat := 1\n  def m2 : Nat := 2\nend\ninstance : Inhabited Nat := ⟨0⟩\n";
+    let parsed_mut = parse_lean_module("Mut", mutual_src).unwrap();
+    let mut seen = BTreeMap::new();
+    let mut decls = Vec::new();
+    let rendered = render_single_module(
+        &parsed_mut,
+        RuntimeProfile::AeneasCore,
+        true,
+        &BTreeSet::new(),
+        &[],
+        &mut seen,
+        &mut decls,
+    )
+    .unwrap();
+    assert!(rendered.contains("mutual"));
+    assert!(rendered.contains("instance : Inhabited Nat"));
+
+    // 6. resolve_unique_extraction_dir with direct Extraction/ + nested subdir & non-dir file.
+    let root = tempfile::tempdir().unwrap();
+    fs::write(root.path().join("stray.txt"), "ignore").unwrap();
+    fs::create_dir_all(root.path().join("EmptyPkg/Extraction")).unwrap();
+    fs::write(
+        root.path()
+            .join("EmptyPkg/Extraction/FunsExternal_Template.lean"),
+        "axiom x : True\n",
+    )
+    .unwrap();
+    fs::create_dir_all(root.path().join("Extraction/Sub")).unwrap();
+    fs::write(root.path().join("Extraction/Sub/Mod.lean"), "def z := 1\n").unwrap();
+    let (pkg, ext_dir) = resolve_unique_extraction_dir(root.path()).unwrap();
+    assert_eq!(pkg, "");
+    assert_eq!(ext_dir, root.path().join("Extraction"));
+
+    // 7. discover_and_parse_modules rejects non-regular-file dependency path.
+    let bad_root = tempfile::tempdir().unwrap();
+    let ext = bad_root.path().join("Extraction");
+    fs::create_dir_all(&ext).unwrap();
+    fs::write(ext.join("Main.lean"), "import DirDep\ndef m := 1\n").unwrap();
+    fs::create_dir_all(bad_root.path().join("DirDep.lean")).unwrap();
+    let err = discover_and_parse_modules(bad_root.path(), &ext).unwrap_err();
+    assert!(err.to_string().contains("is not a regular file"));
+}

@@ -388,7 +388,16 @@ pub fn validate_cache_root_with_forbidden(
     let abs_root = absolutize_cache_root(cache_root)?;
     create_missing_dirs_no_symlinks(&existing_prefix, &missing_suffix)?;
     ensure_real_directory(&abs_root, "root", false)?;
-    let canon_cache = fs::canonicalize(&abs_root).map_err(|e| {
+    let canon_cache = canonicalize_cache_root(&abs_root, cache_root)?;
+    check_all_cache_overlaps(&canon_cache, runtime_bundle_root, forbidden_roots)?;
+    Ok(canon_cache)
+}
+
+fn canonicalize_cache_root(
+    abs_root: &Path,
+    cache_root: &Path,
+) -> Result<PathBuf, CacheIntegrityError> {
+    fs::canonicalize(abs_root).map_err(|e| {
         CacheIntegrityError::new(
             "root",
             format!(
@@ -396,10 +405,26 @@ pub fn validate_cache_root_with_forbidden(
                 cache_root.display()
             ),
         )
-    })?;
-    check_canonical_overlap(&canon_cache, runtime_bundle_root)?;
-    check_forbidden_overlaps(&canon_cache, forbidden_roots)?;
-    Ok(canon_cache)
+    })
+}
+
+fn validate_non_empty_cache_path(cache_root: &Path) -> Result<(), CacheIntegrityError> {
+    if cache_root.as_os_str().is_empty() || cache_root.as_os_str().as_encoded_bytes().contains(&0) {
+        return Err(CacheIntegrityError::new(
+            "root",
+            "cache directory path must not be empty or contain NUL",
+        ));
+    }
+    Ok(())
+}
+
+fn check_all_cache_overlaps(
+    canon_cache: &Path,
+    runtime_bundle_root: Option<&Path>,
+    forbidden_roots: &[(&str, &Path)],
+) -> Result<(), CacheIntegrityError> {
+    check_canonical_overlap(canon_cache, runtime_bundle_root)?;
+    check_forbidden_overlaps(canon_cache, forbidden_roots)
 }
 
 fn resolve_and_check_cache_root_projected(
@@ -407,28 +432,12 @@ fn resolve_and_check_cache_root_projected(
     runtime_bundle_root: Option<&Path>,
     forbidden_roots: &[(&str, &Path)],
 ) -> Result<(PathBuf, Vec<OsString>, PathBuf), CacheIntegrityError> {
-    if cache_root.as_os_str().is_empty() || cache_root.as_os_str().as_encoded_bytes().contains(&0) {
-        return Err(CacheIntegrityError::new(
-            "root",
-            "cache directory path must not be empty or contain NUL",
-        ));
-    }
+    validate_non_empty_cache_path(cache_root)?;
     let abs_root = absolutize_cache_root(cache_root)?;
     let (existing_prefix, missing_suffix) = project_cache_root_before_create(&abs_root)?;
-    let mut projected = fs::canonicalize(&existing_prefix).map_err(|e| {
-        CacheIntegrityError::new(
-            "root",
-            format!(
-                "failed to canonicalize existing cache ancestor {}: {e}",
-                existing_prefix.display()
-            ),
-        )
-    })?;
-    for seg in &missing_suffix {
-        projected.push(seg);
-    }
-    check_canonical_overlap(&projected, runtime_bundle_root)?;
-    check_forbidden_overlaps(&projected, forbidden_roots)?;
+    let projected =
+        canonicalize_projected_path(&existing_prefix, &missing_suffix, "existing cache ancestor")?;
+    check_all_cache_overlaps(&projected, runtime_bundle_root, forbidden_roots)?;
     Ok((existing_prefix, missing_suffix, projected))
 }
 
@@ -446,3 +455,6 @@ mod fs_guard;
 pub use fs_guard::*;
 mod verify_entry;
 use verify_entry::*;
+
+#[cfg(test)]
+mod tests;

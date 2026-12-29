@@ -27,29 +27,51 @@ pub(super) fn discover_and_parse_modules(
         let raw = fs::read_to_string(&path)
             .with_context(|| format!("failed to read extracted Lean module {}", path.display()))?;
         let parsed = parse_lean_module(&mod_name, &raw)?;
-        for dep in &parsed.local_imports {
-            if parsed_map.contains_key(dep) {
-                continue;
-            }
-            let dep_path = lean_path_from_module_name(lean_root, dep);
-            let Some(dep_meta) = path_metadata_optional(&dep_path)? else {
-                bail!(
-                    "missing dependency module `{dep}` imported by `{mod_name}` (expected {})",
-                    dep_path.display()
-                );
-            };
-            if !dep_meta.is_file() {
-                bail!(
-                    "dependency module path `{dep}` imported by `{mod_name}` is not a regular file ({})",
-                    dep_path.display()
-                );
-            }
-            queue.push((dep.clone(), dep_path));
-        }
+        enqueue_local_imports(
+            lean_root,
+            &mod_name,
+            &parsed.local_imports,
+            &parsed_map,
+            &mut queue,
+        )?;
         parsed_map.insert(mod_name, parsed);
     }
 
     Ok(parsed_map)
+}
+
+fn enqueue_local_imports(
+    lean_root: &Path,
+    mod_name: &str,
+    local_imports: &[String],
+    parsed_map: &BTreeMap<String, ParsedLeanModule>,
+    queue: &mut Vec<(String, PathBuf)>,
+) -> Result<()> {
+    for dep in local_imports {
+        if parsed_map.contains_key(dep) {
+            continue;
+        }
+        let dep_path = resolve_local_dep_path(lean_root, mod_name, dep)?;
+        queue.push((dep.clone(), dep_path));
+    }
+    Ok(())
+}
+
+fn resolve_local_dep_path(lean_root: &Path, mod_name: &str, dep: &str) -> Result<PathBuf> {
+    let dep_path = lean_path_from_module_name(lean_root, dep);
+    let Some(dep_meta) = path_metadata_optional(&dep_path)? else {
+        bail!(
+            "missing dependency module `{dep}` imported by `{mod_name}` (expected {})",
+            dep_path.display()
+        );
+    };
+    if !dep_meta.is_file() {
+        bail!(
+            "dependency module path `{dep}` imported by `{mod_name}` is not a regular file ({})",
+            dep_path.display()
+        );
+    }
+    Ok(dep_path)
 }
 
 pub(super) fn collect_lean_files_rec(dir: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
@@ -58,14 +80,19 @@ pub(super) fn collect_lean_files_rec(dir: &Path, out: &mut Vec<PathBuf>) -> Resu
     for entry in entries {
         let entry = entry
             .with_context(|| format!("failed to read directory entry under {}", dir.display()))?;
-        let path = entry.path();
-        let meta = fs::metadata(&path)
-            .with_context(|| format!("failed to stat Lean module path {}", path.display()))?;
-        if meta.is_dir() {
-            collect_lean_files_rec(&path, out)?;
-        } else if meta.is_file() && is_non_template_lean_name(&path) {
-            out.push(path);
-        }
+        collect_lean_entry(&entry, out)?;
+    }
+    Ok(())
+}
+
+fn collect_lean_entry(entry: &fs::DirEntry, out: &mut Vec<PathBuf>) -> Result<()> {
+    let path = entry.path();
+    let meta = fs::metadata(&path)
+        .with_context(|| format!("failed to stat Lean module path {}", path.display()))?;
+    if meta.is_dir() {
+        collect_lean_files_rec(&path, out)?;
+    } else if meta.is_file() && is_non_template_lean_name(&path) {
+        out.push(path);
     }
     Ok(())
 }
@@ -98,9 +125,9 @@ pub(super) fn is_external_runtime_import(mod_name: &str) -> bool {
     EXTERNAL_RUNTIME_ROOTS.contains(&root)
 }
 
-pub(super) fn topo_sort_modules(
-    modules: &BTreeMap<String, ParsedLeanModule>,
-) -> Result<Vec<String>> {
+type ModuleDepGraph = (BTreeMap<String, usize>, BTreeMap<String, Vec<String>>);
+
+fn build_module_dep_graph(modules: &BTreeMap<String, ParsedLeanModule>) -> ModuleDepGraph {
     let mut in_degree: BTreeMap<String, usize> = BTreeMap::new();
     let mut dependents: BTreeMap<String, Vec<String>> = BTreeMap::new();
     for (name, m) in modules {
@@ -115,7 +142,32 @@ pub(super) fn topo_sort_modules(
             }
         }
     }
+    (in_degree, dependents)
+}
 
+fn release_dependents(
+    next: &str,
+    dependents: &BTreeMap<String, Vec<String>>,
+    in_degree: &mut BTreeMap<String, usize>,
+    ready: &mut BTreeSet<String>,
+) {
+    let Some(children) = dependents.get(next) else {
+        return;
+    };
+    for child in children {
+        if let Some(deg) = in_degree.get_mut(child) {
+            *deg = deg.saturating_sub(1);
+            if *deg == 0 {
+                ready.insert(child.clone());
+            }
+        }
+    }
+}
+
+pub(super) fn topo_sort_modules(
+    modules: &BTreeMap<String, ParsedLeanModule>,
+) -> Result<Vec<String>> {
+    let (mut in_degree, dependents) = build_module_dep_graph(modules);
     let mut ready: BTreeSet<String> = in_degree
         .iter()
         .filter(|&(_, &deg)| deg == 0)
@@ -125,16 +177,7 @@ pub(super) fn topo_sort_modules(
 
     while let Some(next) = ready.pop_first() {
         ordered.push(next.clone());
-        if let Some(children) = dependents.get(&next) {
-            for child in children {
-                if let Some(deg) = in_degree.get_mut(child) {
-                    *deg = deg.saturating_sub(1);
-                    if *deg == 0 {
-                        ready.insert(child.clone());
-                    }
-                }
-            }
-        }
+        release_dependents(&next, &dependents, &mut in_degree, &mut ready);
     }
 
     if ordered.len() != modules.len() {
@@ -266,49 +309,65 @@ pub(super) fn leading_indent(line: &str) -> usize {
 pub(super) fn process_lean_line(st: &mut ModuleParseState, line: &str) -> Result<()> {
     let was_in_comment = st.block_comment_depth > 0;
     let delta_after = update_block_comment_depth(line, st.block_comment_depth);
-    let trimmed = line.trim();
-
-    if was_in_comment {
-        append_comment_continuation(st, line);
-        st.block_comment_depth = delta_after;
-        return Ok(());
-    }
-
-    let indent = leading_indent(line);
-    let col0 = indent == 0;
-    if st.pending_attr_depth > 0 {
-        handle_pending_attr_continuation(st, line, indent)?;
-        st.block_comment_depth = delta_after;
-        return Ok(());
-    }
-
-    if col0 && handle_col0_header_or_import(st, trimmed) {
-        st.block_comment_depth = delta_after;
-        return Ok(());
-    }
-
-    if try_handle_decl_or_prefix(st, line, trimmed, indent)? {
-        st.block_comment_depth = delta_after;
-        return Ok(());
-    }
-
-    if col0 && trimmed.starts_with("--") {
-        handle_col0_line_comment(st, line);
-        st.block_comment_depth = delta_after;
-        return Ok(());
-    }
-
-    if !st.in_mutual
-        && (col0 || st.active_decl.is_none())
-        && try_handle_scope_or_directive(st, line, trimmed)?
-    {
-        st.block_comment_depth = delta_after;
-        return Ok(());
-    }
-
-    handle_decl_or_body_line(st, line, trimmed, indent);
+    dispatch_lean_line(st, line, was_in_comment)?;
     st.block_comment_depth = delta_after;
     Ok(())
+}
+
+fn dispatch_lean_line(st: &mut ModuleParseState, line: &str, was_in_comment: bool) -> Result<()> {
+    if was_in_comment {
+        append_comment_continuation(st, line);
+        return Ok(());
+    }
+    let indent = leading_indent(line);
+    if st.pending_attr_depth > 0 {
+        return handle_pending_attr_continuation(st, line, indent);
+    }
+    dispatch_active_lean_line(st, line, line.trim(), indent)
+}
+
+fn dispatch_active_lean_line(
+    st: &mut ModuleParseState,
+    line: &str,
+    trimmed: &str,
+    indent: usize,
+) -> Result<()> {
+    let col0 = indent == 0;
+    if try_handle_col0_special(st, line, trimmed, col0) {
+        return Ok(());
+    }
+    if try_handle_decl_or_prefix(st, line, trimmed, indent)? {
+        return Ok(());
+    }
+    if can_handle_scope_or_directive(st, col0) && try_handle_scope_or_directive(st, line, trimmed)?
+    {
+        return Ok(());
+    }
+    handle_decl_or_body_line(st, line, trimmed, indent);
+    Ok(())
+}
+
+fn try_handle_col0_special(
+    st: &mut ModuleParseState,
+    line: &str,
+    trimmed: &str,
+    col0: bool,
+) -> bool {
+    if !col0 {
+        return false;
+    }
+    if handle_col0_header_or_import(st, trimmed) {
+        return true;
+    }
+    if trimmed.starts_with("--") {
+        handle_col0_line_comment(st, line);
+        return true;
+    }
+    false
+}
+
+fn can_handle_scope_or_directive(st: &ModuleParseState, col0: bool) -> bool {
+    !st.in_mutual && (col0 || st.active_decl.is_none())
 }
 
 pub(super) fn try_handle_decl_or_prefix(
@@ -404,36 +463,9 @@ pub(super) fn peel_complete_attributes(mut s: &str) -> (&str, Option<usize>) {
     }
 }
 
-pub(super) fn split_closing_attr_line(line: &str, mut depth: usize) -> (usize, Option<&str>) {
-    let bytes = line.as_bytes();
-    let mut in_string = false;
-    let mut i = 0;
-    while i < bytes.len() {
-        if in_string {
-            if bytes[i] == b'\\' {
-                i += 2;
-                continue;
-            }
-            if bytes[i] == b'"' {
-                in_string = false;
-            }
-            i += 1;
-            continue;
-        }
-        match bytes[i] {
-            b'"' => in_string = true,
-            b'[' => depth += 1,
-            b']' => {
-                depth = depth.saturating_sub(1);
-                if depth == 0 {
-                    return (0, Some(&line[i + 1..]));
-                }
-            }
-            _ => {}
-        }
-        i += 1;
-    }
-    (depth, None)
+pub(super) fn split_closing_attr_line(line: &str, depth: usize) -> (usize, Option<&str>) {
+    let (next_depth, close_idx) = scan_attr_brackets(line, depth, true);
+    (next_depth, close_idx.map(|i| &line[i + 1..]))
 }
 
 pub(super) fn start_new_decl(st: &mut ModuleParseState, line: &str, trimmed: &str, indent: usize) {
@@ -537,22 +569,30 @@ pub(super) fn append_to_active_or_pending(st: &mut ModuleParseState, line: &str)
     }
 }
 
+fn is_col0_module_header(trimmed: &str) -> bool {
+    matches!(
+        trimmed,
+        "module" | "@[expose] public section" | "public section"
+    )
+}
+
+fn record_parsed_import(st: &mut ModuleParseState, imp: String) {
+    let target = if is_external_runtime_import(&imp) {
+        &mut st.external_imports
+    } else {
+        &mut st.local_imports
+    };
+    if !target.contains(&imp) {
+        target.push(imp);
+    }
+}
+
 pub(super) fn handle_col0_header_or_import(st: &mut ModuleParseState, trimmed: &str) -> bool {
-    if !st.seen_body_item
-        && (trimmed == "module"
-            || trimmed == "@[expose] public section"
-            || trimmed == "public section")
-    {
+    if !st.seen_body_item && is_col0_module_header(trimmed) {
         return true;
     }
     if let Some(imp) = parse_import_line(trimmed) {
-        if is_external_runtime_import(&imp) {
-            if !st.external_imports.contains(&imp) {
-                st.external_imports.push(imp);
-            }
-        } else if !st.local_imports.contains(&imp) {
-            st.local_imports.push(imp);
-        }
+        record_parsed_import(st, imp);
         return true;
     }
     if !st.seen_body_item && trimmed == "noncomputable section" {
@@ -581,62 +621,100 @@ pub(super) fn handle_col0_line_comment(st: &mut ModuleParseState, line: &str) {
     }
 }
 
+enum ScopeOrDirectiveKind<'a> {
+    Namespace(&'a str),
+    Section,
+    End,
+    Directive,
+}
+
+fn classify_scope_or_directive(trimmed: &str) -> Option<ScopeOrDirectiveKind<'_>> {
+    if let Some(ns) = trimmed.strip_prefix("namespace ") {
+        return Some(ScopeOrDirectiveKind::Namespace(ns));
+    }
+    if trimmed == "section" || trimmed.starts_with("section ") {
+        return Some(ScopeOrDirectiveKind::Section);
+    }
+    if trimmed == "end" || trimmed.starts_with("end ") {
+        return Some(ScopeOrDirectiveKind::End);
+    }
+    is_directive_line(trimmed).then_some(ScopeOrDirectiveKind::Directive)
+}
+
 pub(super) fn try_handle_scope_or_directive(
     st: &mut ModuleParseState,
     line: &str,
     trimmed: &str,
 ) -> Result<bool> {
-    if let Some(ns) = trimmed.strip_prefix("namespace ") {
-        st.flush_active_decl();
-        ensure_no_unconsumed_pending(st, trimmed)?;
-        st.seen_body_item = true;
-        let parts: Vec<String> = ns
-            .trim()
-            .split('.')
-            .filter(|s| !s.is_empty())
-            .map(str::to_string)
-            .collect();
-        if parts.is_empty() {
-            bail!(
-                "empty `namespace` declaration in module `{}`",
-                st.module_name
-            );
-        }
-        st.scope_stack.push(ScopeFrame::Namespace(parts));
-        st.items.push(ModuleItem::ScopeLine(line.to_string()));
-        return Ok(true);
+    let Some(kind) = classify_scope_or_directive(trimmed) else {
+        return Ok(false);
+    };
+    match kind {
+        ScopeOrDirectiveKind::Namespace(ns) => handle_namespace_open(st, line, trimmed, ns)?,
+        ScopeOrDirectiveKind::Section => handle_section_open(st, line, trimmed)?,
+        ScopeOrDirectiveKind::End => handle_scope_end(st, line, trimmed)?,
+        ScopeOrDirectiveKind::Directive => handle_directive_line(st, line, trimmed)?,
     }
-    if trimmed == "section" || trimmed.starts_with("section ") {
-        st.flush_active_decl();
-        ensure_no_unconsumed_pending(st, trimmed)?;
-        st.seen_body_item = true;
-        let sec_name = trimmed
-            .strip_prefix("section ")
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string);
-        st.scope_stack.push(ScopeFrame::Section(sec_name));
-        st.items.push(ModuleItem::ScopeLine(line.to_string()));
-        return Ok(true);
+    Ok(true)
+}
+
+fn handle_namespace_open(
+    st: &mut ModuleParseState,
+    line: &str,
+    trimmed: &str,
+    ns: &str,
+) -> Result<()> {
+    st.flush_active_decl();
+    ensure_no_unconsumed_pending(st, trimmed)?;
+    st.seen_body_item = true;
+    let parts: Vec<String> = ns
+        .trim()
+        .split('.')
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .collect();
+    if parts.is_empty() {
+        bail!(
+            "empty `namespace` declaration in module `{}`",
+            st.module_name
+        );
     }
-    if trimmed == "end" || trimmed.starts_with("end ") {
-        st.flush_active_decl();
-        ensure_no_unconsumed_pending(st, trimmed)?;
-        pop_scope_frame(st, trimmed)?;
-        st.items.push(ModuleItem::ScopeLine(line.to_string()));
-        return Ok(true);
+    st.scope_stack.push(ScopeFrame::Namespace(parts));
+    st.items.push(ModuleItem::ScopeLine(line.to_string()));
+    Ok(())
+}
+
+fn handle_section_open(st: &mut ModuleParseState, line: &str, trimmed: &str) -> Result<()> {
+    st.flush_active_decl();
+    ensure_no_unconsumed_pending(st, trimmed)?;
+    st.seen_body_item = true;
+    let sec_name = trimmed
+        .strip_prefix("section ")
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    st.scope_stack.push(ScopeFrame::Section(sec_name));
+    st.items.push(ModuleItem::ScopeLine(line.to_string()));
+    Ok(())
+}
+
+fn handle_scope_end(st: &mut ModuleParseState, line: &str, trimmed: &str) -> Result<()> {
+    st.flush_active_decl();
+    ensure_no_unconsumed_pending(st, trimmed)?;
+    pop_scope_frame(st, trimmed)?;
+    st.items.push(ModuleItem::ScopeLine(line.to_string()));
+    Ok(())
+}
+
+fn handle_directive_line(st: &mut ModuleParseState, line: &str, trimmed: &str) -> Result<()> {
+    st.flush_active_decl();
+    ensure_no_unconsumed_pending(st, trimmed)?;
+    if !st.seen_body_item && st.scope_stack.is_empty() {
+        st.header_directives.push(trimmed.to_string());
+    } else {
+        st.items.push(ModuleItem::Directive(line.to_string()));
     }
-    if is_directive_line(trimmed) {
-        st.flush_active_decl();
-        ensure_no_unconsumed_pending(st, trimmed)?;
-        if !st.seen_body_item && st.scope_stack.is_empty() {
-            st.header_directives.push(trimmed.to_string());
-        } else {
-            st.items.push(ModuleItem::Directive(line.to_string()));
-        }
-        return Ok(true);
-    }
-    Ok(false)
+    Ok(())
 }
 
 pub(super) fn pop_scope_frame(st: &mut ModuleParseState, trimmed: &str) -> Result<()> {
@@ -647,28 +725,31 @@ pub(super) fn pop_scope_frame(st: &mut ModuleParseState, trimmed: &str) -> Resul
         );
     };
     let end_name = trimmed.strip_prefix("end ").map(str::trim);
-    match (&frame, end_name) {
+    validate_scope_close(&frame, end_name, &st.module_name)
+}
+
+fn validate_scope_close(
+    frame: &ScopeFrame,
+    end_name: Option<&str>,
+    module_name: &str,
+) -> Result<()> {
+    match (frame, end_name) {
         (ScopeFrame::Namespace(parts), Some(given)) => {
             let expected = parts.join(".");
             if given != expected {
                 bail!(
-                    "mismatched `end {given}` for `namespace {expected}` in module `{}`",
-                    st.module_name
+                    "mismatched `end {given}` for `namespace {expected}` in module `{module_name}`"
                 );
             }
         }
         (ScopeFrame::Namespace(parts), None) => {
             bail!(
-                "bare `end` cannot close `namespace {}` in module `{}`",
-                parts.join("."),
-                st.module_name
+                "bare `end` cannot close `namespace {}` in module `{module_name}`",
+                parts.join(".")
             );
         }
         (ScopeFrame::Section(Some(sec)), Some(given)) if sec != given => {
-            bail!(
-                "mismatched `end {given}` for `section {sec}` in module `{}`",
-                st.module_name
-            );
+            bail!("mismatched `end {given}` for `section {sec}` in module `{module_name}`");
         }
         _ => {}
     }
@@ -690,21 +771,24 @@ pub(super) fn handle_decl_or_body_line(
     indent: usize,
 ) {
     if st.in_mutual {
-        let mutual_indent = st.active_decl.as_ref().map(|d| d.indent).unwrap_or(0);
-        if let Some(ref mut decl) = st.active_decl {
-            decl.lines.push(line.to_string());
-        }
-        if indent <= mutual_indent && trimmed == "end" {
-            st.in_mutual = false;
-            st.flush_active_decl();
-        }
+        handle_mutual_body_line(st, line, trimmed, indent);
         return;
     }
-
     if let Some(ref mut decl) = st.active_decl {
         decl.lines.push(line.to_string());
     } else if !trimmed.is_empty() {
         st.pending_prefix.push(line.to_string());
+    }
+}
+
+fn handle_mutual_body_line(st: &mut ModuleParseState, line: &str, trimmed: &str, indent: usize) {
+    let mutual_indent = st.active_decl.as_ref().map(|d| d.indent).unwrap_or(0);
+    if let Some(ref mut decl) = st.active_decl {
+        decl.lines.push(line.to_string());
+    }
+    if indent <= mutual_indent && trimmed == "end" {
+        st.in_mutual = false;
+        st.flush_active_decl();
     }
 }
 
@@ -713,63 +797,45 @@ pub(super) fn strip_leading_attributes(s: &str) -> Option<&str> {
     open_depth.is_none().then_some(rest)
 }
 
-pub(super) fn find_matching_attr_close(s: &str) -> Option<usize> {
-    let bytes = s.as_bytes();
-    let mut depth = 1usize;
+fn step_attr_string_byte(bytes: &[u8], i: usize, in_string: &mut bool) -> usize {
+    if bytes[i] == b'\\' {
+        return i + 2;
+    }
+    if bytes[i] == b'"' {
+        *in_string = false;
+    }
+    i + 1
+}
+
+fn scan_attr_brackets(line: &str, mut depth: usize, stop_at_zero: bool) -> (usize, Option<usize>) {
+    let bytes = line.as_bytes();
     let mut in_string = false;
     let mut i = 0;
     while i < bytes.len() {
         if in_string {
-            if bytes[i] == b'\\' {
-                i += 2;
-                continue;
-            }
-            if bytes[i] == b'"' {
-                in_string = false;
-            }
-            i += 1;
+            i = step_attr_string_byte(bytes, i, &mut in_string);
             continue;
         }
         match bytes[i] {
             b'"' => in_string = true,
             b'[' => depth += 1,
             b']' => {
-                depth -= 1;
-                if depth == 0 {
-                    return Some(i);
+                depth = depth.saturating_sub(1);
+                if stop_at_zero && depth == 0 {
+                    return (0, Some(i));
                 }
             }
             _ => {}
         }
         i += 1;
     }
-    None
+    (depth, None)
 }
 
-pub(super) fn update_attr_bracket_depth(line: &str, mut depth: usize) -> usize {
-    let bytes = line.as_bytes();
-    let mut in_string = false;
-    let mut i = 0;
-    while i < bytes.len() {
-        if in_string {
-            if bytes[i] == b'\\' {
-                i += 2;
-                continue;
-            }
-            if bytes[i] == b'"' {
-                in_string = false;
-            }
-            i += 1;
-            continue;
-        }
-        if bytes[i] == b'"' {
-            in_string = true;
-        } else if bytes[i] == b'[' {
-            depth += 1;
-        } else if bytes[i] == b']' {
-            depth = depth.saturating_sub(1);
-        }
-        i += 1;
-    }
-    depth
+pub(super) fn find_matching_attr_close(s: &str) -> Option<usize> {
+    scan_attr_brackets(s, 1, true).1
+}
+
+pub(super) fn update_attr_bracket_depth(line: &str, depth: usize) -> usize {
+    scan_attr_brackets(line, depth, false).0
 }
