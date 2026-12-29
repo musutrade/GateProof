@@ -1,3 +1,5 @@
+#![cfg(test)]
+
 use super::*;
 
 #[test]
@@ -1017,6 +1019,7 @@ fn build_hax_args_enforces_offline_flag() {
         baseline_contract: None,
         require_baseline: false,
         candidate_config_error: None,
+        incremental: false,
     };
     let args = build_hax_args(&cfg);
     assert_eq!(args.first().map(String::as_str), Some("--offline"));
@@ -1087,6 +1090,7 @@ fn load_target_translation_json_handles_valid_missing_malformed_and_ambiguous() 
         baseline_contract: None,
         require_baseline: false,
         candidate_config_error: None,
+        incremental: false,
     };
 
     // Missing when not required -> Ok(None).
@@ -4656,6 +4660,7 @@ fn make_test_verify_config(
         baseline_contract: None,
         require_baseline: false,
         candidate_config_error: None,
+        incremental: false,
     }
 }
 

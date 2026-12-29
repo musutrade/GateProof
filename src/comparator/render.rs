@@ -245,6 +245,8 @@ pub(super) fn evaluate_comparator_output_with_build(
         submodule_layout: None,
         solution_compile_output: String::new(),
         solution_sources: Vec::new(),
+        stage_timings: SixStageTimings::default(),
+        incremental_plan: None,
     }
 }
 

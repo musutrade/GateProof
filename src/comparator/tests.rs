@@ -1,3 +1,5 @@
+#![cfg(test)]
+
 use super::*;
 use crate::contract::{CoverageConfig, TheoremChallenge};
 use std::path::PathBuf;

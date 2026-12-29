@@ -12,7 +12,8 @@ use crate::callsite::{
 };
 use crate::cli::{ToolchainArgs, VerificationMode, VerifyArgs};
 use crate::comparator::{
-    run_lake_comparator, ComparatorInput, ComparatorOutcome, ComparatorReport, ModelCacheContext,
+    run_lake_comparator_incremental, ComparatorInput, ComparatorOutcome, ComparatorReport,
+    ModelCacheContext,
 };
 use crate::config::{resolve_verify_config, ResolvedVerifyConfig};
 use crate::contract::{
@@ -94,6 +95,8 @@ pub struct VerifyReport {
     pub submodule_layout: Option<LeanSubmoduleLayout>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub receipt: Option<VerificationReceipt>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub incremental: Option<crate::incremental::IncrementalReport>,
     #[serde(default)]
     pub pending_obligations: Vec<PendingObligation>,
 }
@@ -517,8 +520,11 @@ fn run_strict_or_critical(
 
     let extract_key = compute_extract_key_if_cached(&ctx, &isolated)?;
     let extract_cache_ctx = build_extract_cache_context(&ctx.cache_root, &extract_key);
+    let extract_started_sys = std::time::SystemTime::now();
+    let extract_started = Instant::now();
     let extracted =
         run_hax_extraction_with_cache(&isolated, ctx.cfg, ctx.toolchain, extract_cache_ctx)?;
+    let extract_elapsed_ms = extract_started.elapsed().as_millis() as u64;
     ctx.cache_report.extract = extracted.cache_report;
     attach_rust_sources_digest(&mut ctx.inputs, extracted.rust_sources_sha256);
     let extract_code = Some(extracted.extract_output.exit_code);
@@ -553,23 +559,60 @@ fn run_strict_or_critical(
     ctx.inputs.extracted_lean_sha256 = Some(sha256_bytes(extracted_body.as_bytes()));
     let compat_adapter_lean =
         select_compat_adapter_lean(&ctx, extracted.native_clamp_audit.as_ref());
-    let model_cache = build_model_cache_context(&ctx, &extract_key);
 
-    let cmp = run_lake_comparator(&ComparatorInput {
-        workspace_dir: isolated._temp.path(),
+    // Always regenerate the full candidate callsite inventory BEFORE submodule compilation
+    // so bidirectional reverse-closure planning runs over the actual candidate graph.
+    let pre_callsite = build_callsite_inventory_phase(
+        &isolated.crate_dir,
+        &crate_ns,
+        &isolated.crate_rel_dir,
+        contract,
+        extracted.translation_json.as_ref(),
+        &extracted.extracted_decls,
+    );
+    attach_translation_digests(
+        &mut ctx.inputs,
+        extracted.translation_json.as_ref(),
+        pre_callsite.inventory.as_ref(),
+    );
+
+    let prepared_inc = prepare_incremental_run(&PrepareIncrementalInput {
+        cfg: ctx.cfg,
+        contract,
+        crate_name: &crate_name,
         crate_ns: &crate_ns,
+        inputs: &ctx.inputs,
+        cache_root: ctx.cache_root.as_deref(),
+        extract_cache_key: extract_key.as_deref(),
         prelude_text,
         extracted_body: &extracted_body,
         external_imports: &extracted.external_imports,
-        spec_texts,
-        contract,
-        mode: ctx.cfg.mode,
-        runtime_profile: ctx.cfg.runtime.profile,
-        runtime_inspection: Some(&ctx.runtime_inspection),
         compat_adapter_lean,
-        toolchain: ctx.toolchain,
-        model_cache,
-    })?;
+        spec_texts,
+        inventory: pre_callsite.inventory.as_ref(),
+        llbc_path: pre_callsite.llbc_path.clone(),
+    });
+    let inc_cmp_ctx = prepared_inc.as_comparator_context();
+    let model_cache = build_model_cache_context(&ctx, &extract_key);
+
+    let cmp = run_lake_comparator_incremental(
+        &ComparatorInput {
+            workspace_dir: isolated._temp.path(),
+            crate_ns: &crate_ns,
+            prelude_text,
+            extracted_body: &extracted_body,
+            external_imports: &extracted.external_imports,
+            spec_texts,
+            contract,
+            mode: ctx.cfg.mode,
+            runtime_profile: ctx.cfg.runtime.profile,
+            runtime_inspection: Some(&ctx.runtime_inspection),
+            compat_adapter_lean,
+            toolchain: ctx.toolchain,
+            model_cache,
+        },
+        Some(&inc_cmp_ctx),
+    )?;
     ctx.cache_report.model = cmp.model_cache_report.clone();
     finalize_verification_scope_key(&mut ctx);
     ctx.inputs.model_lean_sha256 = Some(cmp.report.model_lean_sha256.clone());
@@ -596,22 +639,13 @@ fn run_strict_or_critical(
     let callsite_out = if cmp.cache_integrity_error.is_some() {
         None
     } else {
-        Some(run_callsite_phase(&CallsitePhaseInput {
-            isolated_crate_dir: &isolated.crate_dir,
-            crate_ns: &crate_ns,
-            crate_rel_dir: &isolated.crate_rel_dir,
+        Some(evaluate_callsite_phase(
+            pre_callsite,
             contract,
-            translation_json: extracted.translation_json.as_ref(),
-            extracted_decls: &extracted.extracted_decls,
-            proved_theorems: &cmp.proved_theorems,
-            runtime_profile: ctx.cfg.runtime.profile,
-        }))
+            &cmp.proved_theorems,
+            ctx.cfg.runtime.profile,
+        ))
     };
-    attach_translation_digests(
-        &mut ctx.inputs,
-        extracted.translation_json.as_ref(),
-        callsite_out.as_ref().and_then(|c| c.inventory.as_ref()),
-    );
 
     Ok(assemble_strict_report(
         ctx,
@@ -623,6 +657,9 @@ fn run_strict_or_critical(
             coverage,
             callsite_out,
             native_clamp_audit: extracted.native_clamp_audit,
+            prepared_inc: Some(prepared_inc),
+            extract_started_sys,
+            extract_elapsed_ms,
         },
     ))
 }

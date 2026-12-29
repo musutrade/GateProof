@@ -82,6 +82,9 @@ pub(super) struct StrictReportInputs {
     pub(super) coverage: Option<CoverageReport>,
     pub(super) callsite_out: Option<CallsitePhaseOutput>,
     pub(super) native_clamp_audit: Option<NativeClampAuditReport>,
+    pub(super) prepared_inc: Option<PreparedIncrementalRun>,
+    pub(super) extract_started_sys: std::time::SystemTime,
+    pub(super) extract_elapsed_ms: u64,
 }
 
 pub(super) fn assemble_strict_report(
@@ -96,6 +99,9 @@ pub(super) fn assemble_strict_report(
         coverage,
         callsite_out,
         native_clamp_audit,
+        prepared_inc,
+        extract_started_sys,
+        extract_elapsed_ms,
     } = inputs;
     let mut errors = cmp.report.errors.clone();
     let mut pending = Vec::new();
@@ -134,6 +140,22 @@ pub(super) fn assemble_strict_report(
     );
     let receipt =
         build_verification_receipt(ctx.cfg.mode, ctx.cfg.runtime.profile, passed, &ctx.inputs);
+    let total_elapsed_ms = ctx.started.elapsed().as_millis() as u64;
+    let incremental = prepared_inc.as_ref().map(|prepared| {
+        finalize_incremental_report(&FinalizeIncrementalInput {
+            prepared,
+            crate_name: &crate_name,
+            cfg: ctx.cfg,
+            contract,
+            inputs: &ctx.inputs,
+            cache_report: &ctx.cache_report,
+            cmp: &cmp,
+            passed,
+            extract_started_sys,
+            extract_elapsed_ms,
+            total_elapsed_ms,
+        })
+    });
     let submodule_layout = cmp.submodule_layout;
     let diag_text = tail_chars(&cmp.command_output.combined(), DIAGNOSTICS_TAIL_BYTES);
     let lean_code = cmp.report.exit_code;
@@ -167,6 +189,7 @@ pub(super) fn assemble_strict_report(
     report.group_diagnostics = Some(group_diagnostics);
     report.submodule_layout = submodule_layout;
     report.receipt = Some(receipt);
+    report.incremental = incremental;
     report
 }
 

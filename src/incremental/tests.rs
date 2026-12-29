@@ -1,3 +1,5 @@
+#![cfg(test)]
+
 use super::*;
 use crate::cli::VerificationMode;
 use crate::runtime::{sha256_bytes, RuntimeProfile};
@@ -1395,4 +1397,294 @@ fn store_rejects_symlinks_non_olean_and_file_instead_of_dir() {
             ..
         })
     ));
+}
+
+#[test]
+fn adapter_builds_graph_specs_keys_timings_and_equivalence_snapshot_from_callsite() {
+    use crate::callsite::{
+        build_callsite_inventory, llbc_walk::walk_llbc_value, parse_translation_json,
+        plan_lean_submodule_layout, CallsiteInventoryInput,
+    };
+    use crate::contract::load_formal_contract;
+    use crate::extract::ExtractedLeanDecl;
+    use std::time::{Duration, SystemTime};
+
+    let dir = tempdir().unwrap();
+    fs::create_dir_all(dir.path().join("proofs")).unwrap();
+    fs::write(dir.path().join("proofs/Helper.lean"), "def h := 1\n").unwrap();
+    fs::write(
+        dir.path().join("proofs/Leaf.lean"),
+        "theorem leaf_t : True := trivial\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("proofs/Entry.lean"),
+        "theorem entry_t : True := trivial\n",
+    )
+    .unwrap();
+    let contract_path = dir.path().join("proofs/formal-contract.toml");
+    fs::write(
+        &contract_path,
+        r#"version = 1
+mode = "critical"
+[crate]
+manifest = "Cargo.toml"
+[lean]
+helpers = ["proofs/Helper.lean"]
+[runtime]
+profile = "minimal_prelude"
+aeneas_version = "build-cfd79c8"
+[callsite_policy]
+enabled = true
+submodule_layout = true
+entries = ["demo::entry"]
+[[spec_modules]]
+name = "Leaf"
+file = "proofs/Leaf.lean"
+imports = []
+functions = ["demo::leaf"]
+theorems = ["leaf_t"]
+[[spec_modules]]
+name = "Entry"
+file = "proofs/Entry.lean"
+imports = ["Leaf"]
+functions = ["demo::entry"]
+theorems = ["entry_t"]
+[[theorems]]
+name = "leaf_t"
+statement = "theorem leaf_t : True"
+[[theorems]]
+name = "entry_t"
+statement = "theorem entry_t : True"
+[[obligations]]
+function = "demo::leaf"
+theorems = ["leaf_t"]
+[[obligations]]
+function = "demo::entry"
+theorems = ["entry_t"]
+"#,
+    )
+    .unwrap();
+    let contract = load_formal_contract(&contract_path).unwrap();
+
+    let llbc_val = serde_json::json!({
+        "charon_version": "0.1.333",
+        "has_errors": false,
+        "translated": {
+            "crate_name": "demo",
+            "files": [],
+            "type_decls": [],
+            "fun_decls": [
+                {
+                    "def_id": 0,
+                    "item_meta": { "is_local": true, "name": [{"Ident": ["demo", 0]}, {"Ident": ["leaf", 0]}] },
+                    "body": { "Structured": { "locals": { "arg_count": 0, "locals": [] }, "body": { "statements": [{"kind": "Return"}] } } }
+                },
+                {
+                    "def_id": 1,
+                    "item_meta": { "is_local": true, "name": [{"Ident": ["demo", 0]}, {"Ident": ["entry", 0]}] },
+                    "body": {
+                        "Structured": {
+                            "locals": { "arg_count": 0, "locals": [] },
+                            "body": {
+                                "statements": [
+                                    { "id": 1, "kind": { "Call": { "call": { "func": { "Regular": { "kind": { "Fun": 0 } } }, "args": [] } } } },
+                                    { "kind": "Return" }
+                                ]
+                            }
+                        }
+                    }
+                }
+            ]
+        }
+    });
+    let walk = walk_llbc_value(&llbc_val, "demo", "", &[]).unwrap();
+    let tj_raw = serde_json::json!({
+        "aeneas_version": "build-cfd79c8",
+        "charon_version": "0.1.333",
+        "crate": "demo",
+        "types": [],
+        "globals": [],
+        "trait_decls": [],
+        "trait_impls": [],
+        "functions": [
+            { "def_id": 0, "rust_name": "demo::leaf", "rust_pattern": "demo::leaf", "extract_name": "leaf", "lean_name": "demo.leaf", "lean_file": "Demo.lean", "is_local": true, "is_opaque": false, "can_fail": false, "can_diverge": false, "is_rec": false, "reducible": false },
+            { "def_id": 1, "rust_name": "demo::entry", "rust_pattern": "demo::entry", "extract_name": "entry", "lean_name": "demo.entry", "lean_file": "Demo.lean", "is_local": true, "is_opaque": false, "can_fail": false, "can_diverge": false, "is_rec": false, "reducible": false }
+        ]
+    });
+    let tj = parse_translation_json(&serde_json::to_vec(&tj_raw).unwrap(), "demo", "").unwrap();
+    let decls = vec![
+        ExtractedLeanDecl {
+            lean_fqn: "demo.leaf".into(),
+            module_name: "Demo".into(),
+            rust_doc_path: Some("demo::leaf".into()),
+            source_file: None,
+            source_line: None,
+            source_col: None,
+        },
+        ExtractedLeanDecl {
+            lean_fqn: "demo.entry".into(),
+            module_name: "Demo".into(),
+            rust_doc_path: Some("demo::entry".into()),
+            source_file: None,
+            source_line: None,
+            source_col: None,
+        },
+    ];
+    let inv = build_callsite_inventory(&CallsiteInventoryInput {
+        llbc_walk: &walk,
+        translation: &tj,
+        extracted_decls: &decls,
+        entries: &contract.callsite_policy.entries,
+        function_theorems: &contract.obligations,
+        helper_modules: &["proofs/Helper.lean".into()],
+        model_deps: &["Model".into()],
+    });
+    let layout =
+        plan_lean_submodule_layout(&contract.spec_modules, &[], &contract.callsites, None).unwrap();
+    let sol_sources = vec![
+        (
+            "Solution/Leaf.lean".into(),
+            "theorem leaf_t : True := trivial\n".into(),
+        ),
+        (
+            "Solution/Entry.lean".into(),
+            "theorem entry_t : True := trivial\n".into(),
+        ),
+    ];
+    let inputs = crate::verify::InputDigests {
+        manifest_sha256: "11".repeat(32),
+        prelude_source: "builtin".into(),
+        prelude_sha256: Some("22".repeat(32)),
+        helpers_sha256: BTreeMap::new(),
+        specs_sha256: BTreeMap::new(),
+        rust_sources_sha256: BTreeMap::new(),
+        rust_sources_closure_sha256: Some("33".repeat(32)),
+        cargo_lock_sha256: None,
+        workspace_members_closure: Vec::new(),
+        resolved_features: BTreeMap::new(),
+        active_cfg: Vec::new(),
+        extracted_lean_sha256: Some("44".repeat(32)),
+        model_lean_sha256: Some("55".repeat(32)),
+        contract_sha256: Some(contract.contract_sha256.clone()),
+        baseline_contract_sha256: None,
+        runtime_profile: RuntimeProfile::MinimalPrelude,
+        runtime_manifest_sha256: None,
+        runtime_bundle_sha256: None,
+        tool_lock_sha256: None,
+        toolchain_digest_sha256: "66".repeat(32),
+        native_clamp_adapter_enabled: false,
+        native_clamp_adapter_id: None,
+        native_clamp_adapter_sha256: None,
+        translation_json_sha256: Some(tj.sha256.clone()),
+        translation_json_schema_version: Some(DEFAULT_TRANSLATION_JSON_SCHEMA_VERSION.into()),
+        aeneas_version: Some("build-cfd79c8".into()),
+        branch_path_signature_version: Some(DEFAULT_BRANCH_PATH_SIGNATURE_VERSION.into()),
+        callsite_inventory_sha256: Some(inv.inventory_sha256.clone()),
+    };
+
+    let versions = resolve_version_bindings(&contract, &inputs);
+    let graph = build_dependency_graph_from_callsite(&GraphBuildInput {
+        crate_name: "demo",
+        contract: &contract,
+        inputs: &inputs,
+        inventory: Some(&inv),
+        layout: Some(&layout),
+        solution_sources: &sol_sources,
+        versions: versions.clone(),
+    });
+    assert!(graph.graph_complete);
+    assert!(graph.validate("cand").is_ok());
+    assert!(graph.nodes.contains_key("Solution.Leaf"));
+    assert!(graph.nodes.contains_key("Solution.Entry"));
+    assert!(graph.nodes.contains_key("thm:entry_t"));
+
+    // Missing inventory marks graph incomplete fail-closed.
+    let incomplete_graph = build_dependency_graph_from_callsite(&GraphBuildInput {
+        crate_name: "demo",
+        contract: &contract,
+        inputs: &inputs,
+        inventory: None,
+        layout: None,
+        solution_sources: &[],
+        versions,
+    });
+    assert!(!incomplete_graph.graph_complete);
+
+    // Mapping errors / unsupported calls also mark graph incomplete.
+    let mut bad_inv = inv.clone();
+    bad_inv
+        .mapping_errors
+        .push(crate::callsite::MappingLossRecord {
+            step: crate::callsite::MappingLossStep::TranslationToLean,
+            symbol: "demo::x".into(),
+            detail: "lost".into(),
+        });
+    bad_inv
+        .unsupported_calls
+        .push(crate::callsite::UnsupportedCallRecord {
+            caller_def_path: "demo::entry".into(),
+            callee_def_path: "dyn".into(),
+            branch_path_signature: "root".into(),
+            reason: crate::callsite::UnsupportedCallReason::DynamicDispatch,
+            detail: "dyn".into(),
+            span: None,
+        });
+    let bad_graph = build_dependency_graph_from_callsite(&GraphBuildInput {
+        crate_name: "demo",
+        contract: &contract,
+        inputs: &inputs,
+        inventory: Some(&bad_inv),
+        layout: Some(&layout),
+        solution_sources: &sol_sources,
+        versions: sample_versions(),
+    });
+    assert!(!bad_graph.graph_complete);
+    assert_eq!(bad_graph.unknown_dependencies.len(), 2);
+
+    let specs = build_submodule_specs(&layout, &sol_sources);
+    assert_eq!(specs.len(), 2);
+
+    let rk = build_reuse_key_input(&ReuseKeyBuildInput {
+        mode: VerificationMode::Critical,
+        runtime_profile: RuntimeProfile::MinimalPrelude,
+        contract: &contract,
+        inputs: &inputs,
+        extract_cache_key: Some(&"aa".repeat(32)),
+        model_cache_key: Some(&"bb".repeat(32)),
+        model_lean_sha256: &"55".repeat(32),
+        allowed_axioms: &contract.allowed_axioms,
+    });
+    assert!(rk.compute_key().is_ok());
+
+    let gkey1 = compute_group_snapshot_key(
+        "demo",
+        VerificationMode::Critical,
+        RuntimeProfile::MinimalPrelude,
+        &["b".into(), "a".into()],
+    );
+    let gkey2 = compute_group_snapshot_key(
+        "demo",
+        VerificationMode::Critical,
+        RuntimeProfile::MinimalPrelude,
+        &["a".into(), "b".into()],
+    );
+    assert_eq!(gkey1, gkey2);
+
+    // split_charon_aeneas_timings covers hit, cold with llbc, and cold without llbc.
+    let now = SystemTime::now();
+    assert_eq!(
+        split_charon_aeneas_timings(now, 500, None, true),
+        (Some(0), Some(0))
+    );
+    assert_eq!(
+        split_charon_aeneas_timings(now, 500, None, false),
+        (None, None)
+    );
+    let llbc_file = dir.path().join("demo.llbc");
+    fs::write(&llbc_file, b"{}").unwrap();
+    let earlier = now.checked_sub(Duration::from_millis(50)).unwrap_or(now);
+    let (c_ms, a_ms) = split_charon_aeneas_timings(earlier, 500, Some(&llbc_file), false);
+    assert!(c_ms.is_some() && a_ms.is_some());
+    assert_eq!(c_ms.unwrap() + a_ms.unwrap(), 500);
 }

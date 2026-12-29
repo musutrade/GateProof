@@ -1,3 +1,5 @@
+#![cfg(test)]
+
 use super::*;
 use crate::cli::{ToolchainArgs, VerificationMode, VerifyArgs};
 use crate::contract::{CoverageConfig, TheoremChallenge};
@@ -82,6 +84,7 @@ fn empty_verify_args() -> VerifyArgs {
         extract_defs: Vec::new(),
         hax_timeout_secs: Some(30),
         lean_timeout_secs: Some(30),
+        incremental: false,
     }
 }
 
@@ -490,6 +493,7 @@ fn strict_stages_coverage_diagnostics_prelude_and_lightweight_edge_helpers() {
         baseline_contract: None,
         require_baseline: false,
         candidate_config_error: None,
+        incremental: false,
     };
     let (_, src_min, _) = load_prelude(&cfg).unwrap();
     assert_eq!(src_min, "builtin_minimal_prelude");
@@ -993,6 +997,7 @@ statement = "theorem t : True"
         baseline_contract: None,
         require_baseline: false,
         candidate_config_error: None,
+        incremental: false,
     };
     let mut inputs = safe_input_digests(&cfg, &doctor, &rt_insp.report);
     attach_translation_digests(&mut inputs, Some(&tj), evaluated.inventory.as_ref());
@@ -1010,4 +1015,270 @@ statement = "theorem t : True"
     assert!(!receipt.report_digest_sha256.is_empty());
     cfg.mode = VerificationMode::Strict;
     assert_eq!(cfg.mode, VerificationMode::Strict);
+}
+
+#[cfg(unix)]
+#[test]
+fn offline_incremental_submodules_reuse_fallback_and_equivalence_end_to_end() {
+    let dir = tempdir().unwrap();
+    let tools = dir.path().join("tools");
+    let proj = dir.path().join("proj");
+    let cache = dir.path().join("cache");
+    fs::create_dir_all(proj.join("src")).unwrap();
+    fs::create_dir_all(proj.join("proofs")).unwrap();
+
+    fs::write(
+        proj.join("Cargo.toml"),
+        "[package]\nname = \"inc_demo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    fs::write(
+        proj.join("src/lib.rs"),
+        "pub fn leaf(x: u32) -> u32 { x }\npub fn entry(x: u32) -> u32 { leaf(x) }\n",
+    )
+    .unwrap();
+    fs::write(
+        proj.join("proofs/Leaf.lean"),
+        "open inc_demo\ntheorem leaf_spec (x : Std.U32) : inc_demo.leaf x = ok x := rfl\n#print axioms leaf_spec\n",
+    )
+    .unwrap();
+    fs::write(
+        proj.join("proofs/Entry.lean"),
+        "open inc_demo\ntheorem entry_spec (x : Std.U32) : inc_demo.entry x = ok x := rfl\n#print axioms entry_spec\n",
+    )
+    .unwrap();
+    let contract_path = proj.join("proofs/formal-contract.toml");
+    fs::write(
+        &contract_path,
+        r#"version = 1
+mode = "critical"
+[crate]
+manifest = "Cargo.toml"
+[runtime]
+profile = "minimal_prelude"
+aeneas_version = "build-cfd79c8"
+[axioms]
+allowed = ["propext", "Classical.choice", "Quot.sound"]
+[coverage]
+enabled = false
+[callsite_policy]
+enabled = true
+submodule_layout = true
+entries = ["inc_demo::entry"]
+[[spec_modules]]
+name = "Leaf"
+file = "proofs/Leaf.lean"
+imports = []
+functions = ["inc_demo::leaf"]
+theorems = ["leaf_spec"]
+[[spec_modules]]
+name = "Entry"
+file = "proofs/Entry.lean"
+imports = ["Leaf"]
+functions = ["inc_demo::entry"]
+theorems = ["entry_spec"]
+[[theorems]]
+name = "leaf_spec"
+open_namespaces = ["inc_demo"]
+statement = "theorem leaf_spec (x : Std.U32) : inc_demo.leaf x = ok x"
+[[theorems]]
+name = "entry_spec"
+open_namespaces = ["inc_demo"]
+statement = "theorem entry_spec (x : Std.U32) : inc_demo.entry x = ok x"
+[[obligations]]
+function = "inc_demo::leaf"
+theorems = ["leaf_spec"]
+[[obligations]]
+function = "inc_demo::entry"
+theorems = ["entry_spec"]
+[[callsites]]
+obligation_id = "entry_leaf_0"
+entry = "inc_demo::entry"
+caller = "inc_demo::entry"
+callee = "inc_demo::leaf"
+branch_path_signature = "root"
+ordinal_in_branch = 0
+theorem = "entry_spec"
+callee_theorem = "leaf_spec"
+"#,
+    )
+    .unwrap();
+
+    // Stub toolchain supporting -emit-json, submodule .olean compile, leanexport, and comparator+nanoda.
+    write_exec(
+        &tools.join("cargo-hax"),
+        r#"#!/bin/sh
+if [ "$1" = "--version" ]; then echo "cargo-hax 0.5.1"; exit 0; fi
+mkdir -p proofs/lean/inc_demo/Extraction proofs/lean/llbc
+cat <<'EOF' > proofs/lean/inc_demo/Extraction/IncDemo.lean
+namespace inc_demo
+def leaf (x : Std.U32) : RustM Std.U32 := ok x
+def entry (x : Std.U32) : RustM Std.U32 := leaf x
+end inc_demo
+EOF
+cat <<'EOF' > proofs/lean/llbc/inc_demo.llbc
+{"charon_version":"0.1.333","has_errors":false,"translated":{"crate_name":"inc_demo","files":[],"type_decls":[],"fun_decls":[{"def_id":0,"item_meta":{"is_local":true,"name":[{"Ident":["inc_demo",0]},{"Ident":["leaf",0]}]},"body":{"Structured":{"locals":{"arg_count":1,"locals":[{"index":0,"name":"x"}]},"body":{"statements":[{"kind":"Return"}]}}}},{"def_id":1,"item_meta":{"is_local":true,"name":[{"Ident":["inc_demo",0]},{"Ident":["entry",0]}]},"body":{"Structured":{"locals":{"arg_count":1,"locals":[{"index":0,"name":"x"}]},"body":{"statements":[{"id":1,"kind":{"Call":{"call":{"func":{"Regular":{"kind":{"Fun":0}}},"args":[]}}}},{"kind":"Return"}]}}}}]}}
+EOF
+cat <<'EOF' > proofs/lean/inc_demo/translation.json
+{"aeneas_version":"build-cfd79c8","charon_version":"0.1.333","crate":"inc_demo","types":[],"globals":[],"trait_decls":[],"trait_impls":[],"functions":[{"def_id":0,"rust_name":"inc_demo::leaf","rust_pattern":"inc_demo::leaf","extract_name":"leaf","lean_name":"inc_demo.leaf","lean_file":"IncDemo.lean","is_local":true,"is_opaque":false,"can_fail":false,"can_diverge":false,"is_rec":false,"reducible":false},{"def_id":1,"rust_name":"inc_demo::entry","rust_pattern":"inc_demo::entry","extract_name":"entry","lean_name":"inc_demo.entry","lean_file":"IncDemo.lean","is_local":true,"is_opaque":false,"can_fail":false,"can_diverge":false,"is_rec":false,"reducible":false}]}
+EOF
+exit 0
+"#,
+    );
+    write_exec(
+        &tools.join("lean-4.36.0/bin/lean"),
+        r#"#!/bin/sh
+if [ "$1" = "--version" ]; then echo "Lean (version 4.36.0)"; exit 0; fi
+OUT=""
+SRC=""
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    -o) OUT="$2"; shift 2 ;;
+    -R) shift 2 ;;
+    *) SRC="$1"; shift ;;
+  esac
+done
+if [ -n "$SRC" ] && grep -q "FAIL_NOW" "$SRC" 2>/dev/null; then
+  echo "$SRC:1:1: error: deliberate compile failure" >&2
+  exit 1
+fi
+if [ -n "$OUT" ]; then
+  mkdir -p "$(dirname "$OUT")"
+  echo "olean:$SRC" > "$OUT"
+fi
+if [ "$SRC" = "Challenge.lean" ]; then
+  echo "Challenge.lean:1:0: info: GATE_TYPE_CONSTS leaf_spec [inc_demo.leaf]"
+  echo "Challenge.lean:2:0: info: GATE_TYPE_CONSTS entry_spec [inc_demo.entry]"
+fi
+exit 0
+"#,
+    );
+    write_exec(
+        &tools.join("lean-4.36.0/bin/leanexport"),
+        "#!/bin/sh\necho export_ok\nexit 0\n",
+    );
+    write_exec(
+        &tools.join("lean-4.36.0/bin/lake"),
+        r#"#!/bin/sh
+if [ "$1" = "--version" ]; then echo "Lake version 5.0.0"; exit 0; fi
+echo "Running Lean default kernel on solution"
+echo "Lean default kernel accepts the solution"
+echo "Running nanoda kernel on solution"
+echo "nanoda kernel accepts the solution"
+echo "Your solution is okay!"
+echo "'leaf_spec' depends on axioms: [propext]"
+echo "'entry_spec' depends on axioms: [propext]"
+exit 0
+"#,
+    );
+    write_exec(
+        &tools.join("lean-4.36.0/bin/nanoda_bin"),
+        "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo 'nanoda 0.4.17'; fi\nexit 0\n",
+    );
+    write_exec(&tools.join("bwrap"), FAKE_BWRAP_SH);
+    write_exec(
+        &tools.join("cache/hax/tools/charon/v1/charon"),
+        "#!/bin/sh\necho charon 0.1.333\n",
+    );
+    write_exec(
+        &tools.join("cache/hax/tools/aeneas/v1/aeneas"),
+        "#!/bin/sh\necho aeneas build-cfd79c8\n",
+    );
+
+    let tc_args = ToolchainArgs {
+        tools_dir: Some(tools.clone()),
+        hax_cache_dir: Some(tools.join("cache")),
+        cache_dir: Some(cache.clone()),
+        bwrap: Some(tools.join("bwrap")),
+        ..ToolchainArgs::default()
+    };
+
+    // 1. Cold incremental run -> no baseline graph yet, falls back to full-group & seeds cache.
+    let mut args = empty_verify_args();
+    args.contract = Some(contract_path.clone());
+    args.incremental = true;
+    let cold = run_verify(&args, &tc_args).unwrap();
+    assert!(cold.passed, "cold run failed: {:?}", cold.errors);
+    let cold_inc = cold.incremental.as_ref().unwrap();
+    assert_eq!(
+        cold_inc.effective_mode,
+        crate::incremental::IncrementalExecutionMode::FullGroup
+    );
+    assert!(!cold_inc.verdicts_cached);
+    assert!(cold_inc.full_callsite_inventory_regenerated);
+    assert!(cold_inc.receipt.as_ref().unwrap().passed);
+
+    // 2. Warm caller-only proof edit in Entry.lean -> reuses Leaf.olean and recompiles ONLY Entry!
+    fs::write(
+        proj.join("proofs/Entry.lean"),
+        "-- caller-only edit\nopen inc_demo\ntheorem entry_spec (x : Std.U32) : inc_demo.entry x = ok x := rfl\n#print axioms entry_spec\n",
+    )
+    .unwrap();
+    let warm_inc_rep = run_verify(&args, &tc_args).unwrap();
+    assert!(
+        warm_inc_rep.passed,
+        "warm inc failed: {:?}",
+        warm_inc_rep.errors
+    );
+    let wi = warm_inc_rep.incremental.as_ref().unwrap();
+    assert_eq!(
+        wi.effective_mode,
+        crate::incremental::IncrementalExecutionMode::Incremental
+    );
+    assert!(wi.reused_modules.contains("Solution.Leaf"));
+    assert!(wi.reverified_modules.contains("Solution.Entry"));
+    assert!(!wi.verdicts_cached);
+
+    // 3. Compare forced-full vs warm incremental via EquivalenceSnapshot -> strictly equivalent!
+    let mut full_args = args.clone();
+    full_args.incremental = false;
+    let forced_full = run_verify(&full_args, &tc_args).unwrap();
+    assert!(forced_full.passed);
+    let snap_full = crate::incremental::equivalence_snapshot_from_verify_report(
+        "caller_edit",
+        &forced_full,
+        None,
+    );
+    let snap_inc = crate::incremental::equivalence_snapshot_from_verify_report(
+        "caller_edit",
+        &warm_inc_rep,
+        cold_inc.receipt.as_ref().map(|r| r.receipt_sha256.clone()),
+    );
+    let eq = crate::incremental::compare_full_vs_incremental(&snap_full, &snap_inc);
+    assert!(eq.equivalent, "mismatches: {:?}", eq.mismatches);
+
+    // 4. Failing build when Leaf.olean was reused triggers fail-closed full-group retry & blocks!
+    fs::write(
+        proj.join("proofs/Entry.lean"),
+        "-- FAIL_NOW\nopen inc_demo\ntheorem entry_spec (x : Std.U32) : inc_demo.entry x = ok x := rfl\n",
+    )
+    .unwrap();
+    let fail_inc = run_verify(&args, &tc_args).unwrap();
+    assert!(!fail_inc.passed);
+    let fi = fail_inc.incremental.as_ref().unwrap();
+    assert_eq!(
+        fi.effective_mode,
+        crate::incremental::IncrementalExecutionMode::FullGroup
+    );
+    assert!(fi
+        .fallback_events
+        .iter()
+        .any(|e| e.reason == crate::incremental::FallbackReason::CacheCorrupted));
+    assert!(!fi.receipt.as_ref().unwrap().passed);
+    // Equivalence check on failure case too!
+    let fail_full = run_verify(&full_args, &tc_args).unwrap();
+    assert!(!fail_full.passed);
+    let eq_fail = crate::incremental::compare_full_vs_incremental(
+        &crate::incremental::equivalence_snapshot_from_verify_report(
+            "fail_entry",
+            &fail_full,
+            None,
+        ),
+        &crate::incremental::equivalence_snapshot_from_verify_report("fail_entry", &fail_inc, None),
+    );
+    assert!(
+        eq_fail.equivalent,
+        "fail mismatches: {:?}",
+        eq_fail.mismatches
+    );
 }

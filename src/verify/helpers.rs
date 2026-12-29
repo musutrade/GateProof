@@ -511,6 +511,7 @@ pub(super) fn build_report_from_parts(parts: ReportParts<'_>) -> VerifyReport {
         group_diagnostics: None,
         submodule_layout: None,
         receipt: None,
+        incremental: None,
         pending_obligations,
     }
 }

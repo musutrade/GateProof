@@ -211,6 +211,10 @@ pub struct VerifyArgs {
     /// Timeout in seconds for `lean` / `lake comparator` verification.
     #[arg(long)]
     pub lean_timeout_secs: Option<u64>,
+
+    /// Enable dependency-driven incremental Lean sub-module `.olean` reuse (falls back to full-group on any unknown dep, version mismatch, or cache issue).
+    #[arg(long)]
+    pub incremental: bool,
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -417,6 +421,7 @@ mod tests {
                 extract_defs: Vec::new(),
                 hax_timeout_secs: None,
                 lean_timeout_secs: None,
+                incremental: false,
             })),
         };
         assert!(dispatch(verify_cli).is_err());

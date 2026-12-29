@@ -1,5 +1,8 @@
 #![forbid(unsafe_code)]
 
+#[path = "common/incremental_equivalence.rs"]
+mod incremental_equivalence;
+
 use gateprobes_rust_lean::callsite::{
     build_callsite_inventory, build_function_callers_map, build_group_diagnostics,
     compute_report_digest, diff_callsite_inventories, evaluate_callsite_obligations,

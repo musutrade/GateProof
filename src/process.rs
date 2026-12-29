@@ -4,6 +4,8 @@ use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -45,6 +47,28 @@ pub fn run_with_timeout(
     env: &BTreeMap<String, String>,
     timeout_secs: u64,
 ) -> Result<CommandOutput> {
+    let (out, _) = run_command_impl(
+        program,
+        args,
+        cwd,
+        env,
+        false,
+        Duration::from_secs(timeout_secs),
+        None,
+    )?;
+    Ok(out)
+}
+
+/// Execute a subprocess with timeout while also recording the elapsed millisecond offset when
+/// `marker` first appears on stdout or stderr (used to separate `comparator` vs `nanoda` time).
+pub fn run_with_timeout_and_marker(
+    program: &Path,
+    args: &[String],
+    cwd: Option<&Path>,
+    env: &BTreeMap<String, String>,
+    timeout_secs: u64,
+    marker: &str,
+) -> Result<(CommandOutput, Option<u64>)> {
     run_command_impl(
         program,
         args,
@@ -52,6 +76,7 @@ pub fn run_with_timeout(
         env,
         false,
         Duration::from_secs(timeout_secs),
+        Some(marker),
     )
 }
 
@@ -66,14 +91,16 @@ pub fn run_with_clean_env_timeout(
     env: &BTreeMap<String, String>,
     timeout_secs: u64,
 ) -> Result<CommandOutput> {
-    run_command_impl(
+    let (out, _) = run_command_impl(
         program,
         args,
         cwd,
         env,
         true,
         Duration::from_secs(timeout_secs),
-    )
+        None,
+    )?;
+    Ok(out)
 }
 
 /// Return the canonical map of all non-temporary host-derived variables retained for isolated
@@ -236,6 +263,8 @@ fn link_isolated_hax_tools(iso_xdg_cache: &Path, hax_tools_src: &Path) -> Result
     Ok(())
 }
 
+const MARKER_UNSET: u64 = u64::MAX;
+
 fn run_command_impl(
     program: &Path,
     args: &[String],
@@ -243,7 +272,8 @@ fn run_command_impl(
     env: &BTreeMap<String, String>,
     clear_env: bool,
     timeout: Duration,
-) -> Result<CommandOutput> {
+    marker: Option<&str>,
+) -> Result<(CommandOutput, Option<u64>)> {
     let mut cmd = Command::new(program);
     if clear_env {
         cmd.env_clear();
@@ -260,23 +290,125 @@ fn run_command_impl(
     }
     configure_process_group(&mut cmd);
 
+    let started = Instant::now();
     let mut child = cmd
         .spawn()
         .with_context(|| format!("failed to spawn `{}`", program.display()))?;
 
-    let stdout_handle = spawn_reader(child.stdout.take());
-    let stderr_handle = spawn_reader(child.stderr.take());
+    let marker_hit_ms = Arc::new(AtomicU64::new(MARKER_UNSET));
+    let marker_owned = marker.map(str::to_string);
+    let stdout_handle = spawn_reader_with_marker(
+        child.stdout.take(),
+        marker_owned.clone(),
+        started,
+        Arc::clone(&marker_hit_ms),
+    );
+    let stderr_handle = spawn_reader_with_marker(
+        child.stderr.take(),
+        marker_owned,
+        started,
+        Arc::clone(&marker_hit_ms),
+    );
 
     let (exit_code, timed_out) = wait_with_deadline(&mut child, timeout)?;
     let stdout = join_reader(stdout_handle);
     let stderr = join_reader(stderr_handle);
+    let hit = marker_hit_ms.load(Ordering::Relaxed);
+    let marker_offset_ms = (hit != MARKER_UNSET).then_some(hit);
 
-    Ok(CommandOutput {
-        exit_code,
-        stdout,
-        stderr,
-        timed_out,
+    Ok((
+        CommandOutput {
+            exit_code,
+            stdout,
+            stderr,
+            timed_out,
+        },
+        marker_offset_ms,
+    ))
+}
+
+fn spawn_reader_with_marker<R: Read + Send + 'static>(
+    pipe: Option<R>,
+    marker: Option<String>,
+    started: Instant,
+    hit_ms: Arc<AtomicU64>,
+) -> thread::JoinHandle<String> {
+    thread::spawn(move || match pipe {
+        Some(reader) => read_bounded_with_marker(
+            reader,
+            MAX_STREAM_CAPTURE_BYTES,
+            marker.as_deref(),
+            started,
+            &hit_ms,
+        ),
+        None => String::new(),
     })
+}
+
+fn read_bounded_with_marker<R: Read>(
+    mut reader: R,
+    max_bytes: usize,
+    marker: Option<&str>,
+    started: Instant,
+    hit_ms: &AtomicU64,
+) -> String {
+    let Some(needle) = marker else {
+        return read_bounded_to_string(reader, max_bytes);
+    };
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 4096];
+    let mut dropped: u64 = 0;
+    loop {
+        match reader.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => record_chunk_and_marker(
+                &chunk[..n],
+                max_bytes,
+                needle,
+                started,
+                hit_ms,
+                &mut buf,
+                &mut dropped,
+            ),
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        }
+    }
+    format_captured_bytes(&buf, max_bytes, dropped)
+}
+
+fn record_chunk_and_marker(
+    slice: &[u8],
+    max_bytes: usize,
+    needle: &str,
+    started: Instant,
+    hit_ms: &AtomicU64,
+    buf: &mut Vec<u8>,
+    dropped: &mut u64,
+) {
+    let remaining = max_bytes.saturating_sub(buf.len());
+    let take = slice.len().min(remaining);
+    buf.extend_from_slice(&slice[..take]);
+    *dropped = dropped.saturating_add((slice.len() - take) as u64);
+    if hit_ms.load(Ordering::Relaxed) == MARKER_UNSET
+        && String::from_utf8_lossy(buf).contains(needle)
+    {
+        let ms = started.elapsed().as_millis() as u64;
+        let _ = hit_ms.compare_exchange(MARKER_UNSET, ms, Ordering::Relaxed, Ordering::Relaxed);
+    }
+}
+
+fn format_captured_bytes(buf: &[u8], max_bytes: usize, dropped_bytes: u64) -> String {
+    let mut text = String::from_utf8_lossy(buf).into_owned();
+    if dropped_bytes > 0 {
+        if !text.is_empty() && !text.ends_with('\n') {
+            text.push('\n');
+        }
+        text.push_str(&format!(
+            "[output truncated: exceeded {max_bytes} byte capture limit; discarded {dropped_bytes} additional bytes]"
+        ));
+    }
+    text
 }
 
 fn configure_process_group(cmd: &mut Command) {
@@ -300,10 +432,7 @@ fn kill_process_tree(child: &mut Child) {
     let _ = child.kill();
 }
 
-fn spawn_reader<R: Read + Send + 'static>(pipe: Option<R>) -> thread::JoinHandle<String> {
-    spawn_reader_with_limit(pipe, MAX_STREAM_CAPTURE_BYTES)
-}
-
+#[cfg(test)]
 fn spawn_reader_with_limit<R: Read + Send + 'static>(
     pipe: Option<R>,
     max_bytes: usize,
@@ -318,16 +447,7 @@ fn read_bounded_to_string<R: Read>(mut reader: R, max_bytes: usize) -> String {
     let mut buf = Vec::new();
     let _ = reader.by_ref().take(max_bytes as u64).read_to_end(&mut buf);
     let dropped_bytes = drain_remaining(&mut reader);
-    let mut text = String::from_utf8_lossy(&buf).into_owned();
-    if dropped_bytes > 0 {
-        if !text.is_empty() && !text.ends_with('\n') {
-            text.push('\n');
-        }
-        text.push_str(&format!(
-            "[output truncated: exceeded {max_bytes} byte capture limit; discarded {dropped_bytes} additional bytes]"
-        ));
-    }
-    text
+    format_captured_bytes(&buf, max_bytes, dropped_bytes)
 }
 
 fn drain_remaining<R: Read>(reader: &mut R) -> u64 {
@@ -433,13 +553,14 @@ mod tests {
         let env = BTreeMap::new();
 
         let started = Instant::now();
-        let out = run_command_impl(
+        let (out, _) = run_command_impl(
             Path::new("/bin/sh"),
             &args,
             None,
             &env,
             false,
             Duration::from_millis(400),
+            None,
         )
         .unwrap();
         let elapsed = started.elapsed();
@@ -538,5 +659,37 @@ mod tests {
         fs::create_dir_all(&link_path).unwrap();
         let err = link_isolated_hax_tools(&iso_cache, &tools_a).unwrap_err();
         assert!(err.to_string().contains("unexpected non-symlink"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_with_timeout_and_marker_records_first_marker_offset() {
+        let env = BTreeMap::new();
+        let args = vec![
+            "-c".to_string(),
+            "echo before; echo 'Running nanoda kernel'; echo after".to_string(),
+        ];
+        let (out, offset) = run_with_timeout_and_marker(
+            Path::new("/bin/sh"),
+            &args,
+            None,
+            &env,
+            10,
+            "Running nanoda kernel",
+        )
+        .unwrap();
+        assert_eq!(out.exit_code, 0);
+        assert!(offset.is_some());
+
+        let (_, none_off) = run_with_timeout_and_marker(
+            Path::new("/bin/sh"),
+            &args,
+            None,
+            &env,
+            10,
+            "NEVER_MATCHES",
+        )
+        .unwrap();
+        assert!(none_off.is_none());
     }
 }
