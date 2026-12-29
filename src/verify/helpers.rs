@@ -89,6 +89,9 @@ pub(super) fn compute_extract_key_if_cached(
         native_clamp_adapter_sha256: ctx.inputs.native_clamp_adapter_sha256.as_deref(),
         retained_cargo_env,
         isolated_temp_parent: &isolated_temp_parent,
+        emit_translation_json: true,
+        translation_json_schema_version: TRANSLATION_JSON_SCHEMA_VERSION,
+        locked_aeneas_version: ctx.cfg.runtime.pinned_aeneas_version.as_deref(),
     };
     Ok(Some(input.compute_key()?))
 }
@@ -214,6 +217,11 @@ pub(super) fn safe_input_digests(
         native_clamp_adapter_enabled: runtime.native_clamp_adapter_enabled,
         native_clamp_adapter_id: runtime.native_clamp_adapter_id.clone(),
         native_clamp_adapter_sha256: runtime.native_clamp_adapter_sha256.clone(),
+        translation_json_sha256: None,
+        translation_json_schema_version: None,
+        aeneas_version: None,
+        branch_path_signature_version: None,
+        callsite_inventory_sha256: None,
     }
 }
 
@@ -498,6 +506,11 @@ pub(super) fn build_report_from_parts(parts: ReportParts<'_>) -> VerifyReport {
         comparator,
         coverage,
         native_clamp_audit,
+        callsite_inventory: None,
+        callsite_evaluation: None,
+        group_diagnostics: None,
+        submodule_layout: None,
+        receipt: None,
         pending_obligations,
     }
 }

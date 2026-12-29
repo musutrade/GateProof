@@ -29,6 +29,9 @@ fn renders_ephemeral_challenge_with_sorry_outside_repo() {
         runtime: crate::runtime::ResolvedRuntimeConfig::default(),
         allowed_axioms: BTreeSet::new(),
         coverage: CoverageConfig::default(),
+        callsite_policy: crate::callsite::CallsitePolicyConfig::default(),
+        callsites: Vec::new(),
+        spec_modules: Vec::new(),
         theorems: vec![TheoremChallenge {
             name: "t_ok".into(),
             open_namespaces: vec!["demo_crate".into()],
@@ -78,6 +81,9 @@ fn isolates_gate_type_consts_to_challenge_and_rejects_duplicate_challenge_keys()
         runtime: crate::runtime::ResolvedRuntimeConfig::default(),
         allowed_axioms: BTreeSet::new(),
         coverage: CoverageConfig::default(),
+        callsite_policy: crate::callsite::CallsitePolicyConfig::default(),
+        callsites: Vec::new(),
+        spec_modules: Vec::new(),
         theorems: vec![TheoremChallenge {
             name: "t_ok".into(),
             open_namespaces: vec!["demo".into()],
@@ -178,6 +184,9 @@ fn distinguishes_build_failure_from_lean_and_nanoda_kernel_stages() {
         runtime: crate::runtime::ResolvedRuntimeConfig::default(),
         allowed_axioms: BTreeSet::new(),
         coverage: CoverageConfig::default(),
+        callsite_policy: crate::callsite::CallsitePolicyConfig::default(),
+        callsites: Vec::new(),
+        spec_modules: Vec::new(),
         theorems: vec![TheoremChallenge {
             name: "t_ok".into(),
             open_namespaces: vec!["demo".into()],
@@ -313,6 +322,9 @@ fn comparator_static_guard_rejects_user_compat_alias_injection_in_solution_and_h
         runtime: crate::runtime::ResolvedRuntimeConfig::default(),
         allowed_axioms: BTreeSet::new(),
         coverage: CoverageConfig::default(),
+        callsite_policy: crate::callsite::CallsitePolicyConfig::default(),
+        callsites: Vec::new(),
+        spec_modules: Vec::new(),
         theorems: vec![TheoremChallenge {
             name: "t_ok".into(),
             open_namespaces: vec!["demo".into()],
@@ -339,7 +351,8 @@ fn comparator_static_guard_rejects_user_compat_alias_injection_in_solution_and_h
         model_cache: None,
     };
     let solution_lean = render_solution_module_for_profile(&specs, RuntimeProfile::AeneasCore);
-    let diags = collect_user_compat_injection_diags(&input, &solution_lean);
+    let solution_sources = vec![("Solution.lean".to_string(), solution_lean)];
+    let diags = collect_user_compat_injection_diags(&input, &solution_sources);
     assert_eq!(
         diags.len(),
         2,
@@ -627,6 +640,9 @@ fn g4_rework1_decouples_kernel_verdict_from_cached_model_compile_log() {
         runtime: crate::runtime::ResolvedRuntimeConfig::default(),
         allowed_axioms: BTreeSet::new(),
         coverage: CoverageConfig::default(),
+        callsite_policy: crate::callsite::CallsitePolicyConfig::default(),
+        callsites: Vec::new(),
+        spec_modules: Vec::new(),
         theorems: vec![TheoremChallenge {
             name: "t_ok".into(),
             open_namespaces: vec!["demo".into()],
@@ -814,6 +830,9 @@ fn sample_strict_contract(mode: VerificationMode) -> ResolvedContract {
         runtime: crate::runtime::ResolvedRuntimeConfig::default(),
         allowed_axioms,
         coverage: CoverageConfig::default(),
+        callsite_policy: crate::callsite::CallsitePolicyConfig::default(),
+        callsites: Vec::new(),
+        spec_modules: Vec::new(),
         theorems: vec![TheoremChallenge {
             name: "t_ok".into(),
             open_namespaces: vec!["demo".into()],
@@ -1165,4 +1184,145 @@ exit 0
     );
     assert!(timeout_errs.iter().any(|e| e.contains("timed out")));
     assert!(timeout_errs.iter().any(|e| e.contains("unpermitted axiom")));
+}
+
+#[test]
+fn offline_run_lake_comparator_compiles_explicit_and_layered_submodules() {
+    let dir = tempfile::tempdir().unwrap();
+    let lean_ok = r#"#!/bin/sh
+OUT=""
+SRC=""
+while [ "$#" -gt 0 ]; do
+  if [ "$1" = "-o" ]; then
+    OUT="$2"
+    shift 2
+  else
+    SRC="$1"
+    shift
+  fi
+done
+mkdir -p "$(dirname "$OUT")"
+printf "olean:%s" "$SRC" > "$OUT"
+if [ "$SRC" = "Challenge.lean" ]; then
+  echo "info: Challenge.lean:5:0: GATE_TYPE_CONSTS t_ok [True]"
+fi
+"#;
+    let export_ok = "#!/bin/sh\necho export_ok\n";
+    let lake_ok = "#!/bin/sh\necho 'Running Lean default kernel on solution'\necho 'Lean default kernel accepts the solution'\necho 'Your solution is okay!'\n";
+    let tc = make_fake_comparator_toolchain(dir.path(), lean_ok, export_ok, lake_ok);
+
+    // 1. Explicit `[[spec_modules]]` layout (built strictly from pre-loaded spec_texts; no second disk read).
+    let leaf_src = "theorem leaf_ok : True := trivial\n".to_string();
+    let top_src = "theorem t_ok : True := leaf_ok\n".to_string();
+
+    let mut contract = sample_strict_contract(VerificationMode::Strict);
+    contract.base_dir = dir.path().to_path_buf();
+    contract.spec_modules = vec![
+        crate::callsite::SpecModuleDecl {
+            name: "Leaf".to_string(),
+            file: PathBuf::from("proofs/Leaf.lean"),
+            imports: Vec::new(),
+            functions: vec!["demo::leaf".to_string()],
+            theorems: vec!["t_ok".to_string()],
+        },
+        crate::callsite::SpecModuleDecl {
+            name: "Top".to_string(),
+            file: PathBuf::from("proofs/Top.lean"),
+            imports: vec!["Leaf".to_string()],
+            functions: vec!["demo::top".to_string()],
+            theorems: vec!["t_ok".to_string()],
+        },
+    ];
+    let explicit_spec_texts = vec![leaf_src, top_src];
+
+    // Mismatched spec_texts count must fail closed (never silently fall back to flat Solution.lean).
+    let mismatch_err = run_lake_comparator(&ComparatorInput {
+        workspace_dir: dir.path(),
+        crate_ns: "demo",
+        prelude_text: "import Std\n",
+        extracted_body: "def f := 1\n",
+        external_imports: &[],
+        spec_texts: &[],
+        contract: &contract,
+        mode: VerificationMode::Strict,
+        runtime_profile: RuntimeProfile::MinimalPrelude,
+        runtime_inspection: None,
+        compat_adapter_lean: None,
+        toolchain: &tc,
+        model_cache: None,
+    })
+    .unwrap_err();
+    assert!(mismatch_err
+        .to_string()
+        .contains("does not match declared `[[spec_modules]]` count"));
+
+    let out = run_lake_comparator(&ComparatorInput {
+        workspace_dir: dir.path(),
+        crate_ns: "demo",
+        prelude_text: "import Std\n",
+        extracted_body: "def f := 1\n",
+        external_imports: &[],
+        spec_texts: &explicit_spec_texts,
+        contract: &contract,
+        mode: VerificationMode::Strict,
+        runtime_profile: RuntimeProfile::MinimalPrelude,
+        runtime_inspection: None,
+        compat_adapter_lean: None,
+        toolchain: &tc,
+        model_cache: None,
+    })
+    .unwrap();
+    assert!(out.report.solution_okay, "errors: {:?}", out.report.errors);
+    let layout = out.submodule_layout.as_ref().expect("submodule layout");
+    assert_eq!(layout.modules.len(), 2);
+    assert_eq!(layout.modules[0].module_name, "Solution.Leaf");
+    assert_eq!(layout.modules[1].module_name, "Solution.Top");
+
+    // 2. Multi-file layered `submodule_layout = true` without explicit `spec_modules`.
+    let mut layered = sample_strict_contract(VerificationMode::Strict);
+    layered.callsite_policy.submodule_layout = true;
+    layered.specs = vec![
+        PathBuf::from("proofs/Leaf.lean"),
+        PathBuf::from("proofs/Top.lean"),
+    ];
+    let spec_texts = vec![
+        "theorem leaf_ok : True := trivial\n".to_string(),
+        "theorem t_ok : True := leaf_ok\n".to_string(),
+    ];
+    // Mismatched layered spec_texts count also fails closed (never falls back to flat).
+    assert!(run_lake_comparator(&ComparatorInput {
+        workspace_dir: dir.path(),
+        crate_ns: "demo",
+        prelude_text: "import Std\n",
+        extracted_body: "def f := 1\n",
+        external_imports: &[],
+        spec_texts: &spec_texts[..1],
+        contract: &layered,
+        mode: VerificationMode::Strict,
+        runtime_profile: RuntimeProfile::MinimalPrelude,
+        runtime_inspection: None,
+        compat_adapter_lean: None,
+        toolchain: &tc,
+        model_cache: None,
+    })
+    .is_err());
+
+    let out2 = run_lake_comparator(&ComparatorInput {
+        workspace_dir: dir.path(),
+        crate_ns: "demo",
+        prelude_text: "import Std\n",
+        extracted_body: "def f := 1\n",
+        external_imports: &[],
+        spec_texts: &spec_texts,
+        contract: &layered,
+        mode: VerificationMode::Strict,
+        runtime_profile: RuntimeProfile::MinimalPrelude,
+        runtime_inspection: None,
+        compat_adapter_lean: None,
+        toolchain: &tc,
+        model_cache: None,
+    })
+    .unwrap();
+    assert!(out2.report.solution_okay);
+    assert_eq!(out2.submodule_layout.unwrap().modules.len(), 2);
 }

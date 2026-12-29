@@ -283,8 +283,15 @@ pub fn store_extract_cache(
     let (base_dir, staging_root) = prepare_layer_dirs(cache_root, "extract")?;
     let staging = create_staging_dir(&staging_root, key, "extract")?;
     let files = stage_extract_slots(slots, staging.path())?;
+    let aeneas_version = extract_staged_aeneas_version(staging.path(), &files)?;
     let expected_crates = slots_to_meta(slots);
-    let manifest = build_extract_manifest(key, &expected_crates, extract_output, &files);
+    let manifest = build_extract_manifest(
+        key,
+        &expected_crates,
+        extract_output,
+        &files,
+        aeneas_version,
+    );
     write_manifest_and_sidecar(staging.path(), &manifest, "extract")?;
     let final_dir = base_dir.join(key);
     publish_staging_atomically(staging, &final_dir, "extract", files.len(), |winner_dir| {
@@ -323,7 +330,9 @@ fn build_extract_manifest(
     expected_crates: &[CachedCrateMeta],
     extract_output: &CommandOutput,
     files: &BTreeMap<String, String>,
+    aeneas_version: Option<String>,
 ) -> ExtractCacheManifest {
+    let translation_json_sha256 = collect_translation_json_digests(files);
     ExtractCacheManifest {
         schema: EXTRACT_CACHE_SCHEMA.to_string(),
         cache_key: key.to_string(),
@@ -333,7 +342,87 @@ fn build_extract_manifest(
         stdout: extract_output.stdout.clone(),
         stderr: extract_output.stderr.clone(),
         files: files.clone(),
+        translation_json_schema_version: TRANSLATION_JSON_SCHEMA_VERSION.to_string(),
+        translation_json_sha256,
+        aeneas_version,
     }
+}
+
+fn is_translation_json_payload_rel(rel: &str) -> bool {
+    rel.split_once('/')
+        .is_some_and(|(_, sub)| is_translation_json_subpath(sub))
+}
+
+fn extract_aeneas_version_from_bytes(
+    rel: &str,
+    bytes: &[u8],
+) -> Result<String, CacheIntegrityError> {
+    let val: serde_json::Value = serde_json::from_slice(bytes).map_err(|e| {
+        CacheIntegrityError::new(
+            "extract",
+            format!("cached `{rel}` is not valid JSON while reading aeneas_version: {e}"),
+        )
+    })?;
+    val.get("aeneas_version")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .ok_or_else(|| {
+            CacheIntegrityError::new(
+                "extract",
+                format!("cached `{rel}` is missing a non-empty `aeneas_version` field"),
+            )
+        })
+}
+
+fn extract_staged_aeneas_version(
+    staging_path: &Path,
+    files: &BTreeMap<String, String>,
+) -> Result<Option<String>, CacheIntegrityError> {
+    let payload_root = staging_path.join(ENTRY_PAYLOAD_DIR);
+    let mut detected: Option<String> = None;
+    for rel in files.keys() {
+        if !is_translation_json_payload_rel(rel) {
+            continue;
+        }
+        let bytes = fs::read(payload_root.join(rel)).map_err(|e| {
+            CacheIntegrityError::new(
+                "extract",
+                format!("read staged `{rel}` for aeneas_version: {e}"),
+            )
+        })?;
+        let ver = extract_aeneas_version_from_bytes(rel, &bytes)?;
+        if let Some(ref prev) = detected {
+            if prev != &ver {
+                return Err(CacheIntegrityError::new(
+                    "extract",
+                    format!(
+                        "inconsistent `aeneas_version` across translation.json files: `{prev}` vs `{ver}`"
+                    ),
+                ));
+            }
+        } else {
+            detected = Some(ver);
+        }
+    }
+    Ok(detected)
+}
+
+fn collect_translation_json_digests(files: &BTreeMap<String, String>) -> BTreeMap<String, String> {
+    let mut map = BTreeMap::new();
+    for (rel, sha) in files {
+        if let Some((slot, sub)) = rel.split_once('/') {
+            if is_translation_json_subpath(sub) {
+                map.insert(slot.to_string(), sha.clone());
+            }
+        }
+    }
+    map
+}
+
+fn is_translation_json_subpath(sub_rel: &str) -> bool {
+    sub_rel == "translation.json" || sub_rel.ends_with("/translation.json")
 }
 
 pub fn lookup_model_cache(
@@ -425,7 +514,7 @@ pub(super) fn is_allowed_model_artifact_rel(rel: &str) -> bool {
 }
 
 pub(super) fn is_allowed_extract_artifact_subpath(sub_rel: &str) -> bool {
-    sub_rel.ends_with(".lean") || sub_rel.ends_with(".llbc")
+    sub_rel.ends_with(".lean") || sub_rel.ends_with(".llbc") || is_translation_json_subpath(sub_rel)
 }
 
 pub(super) fn validate_extract_payload_rel<'a>(
@@ -450,7 +539,7 @@ pub(super) fn validate_extract_payload_rel<'a>(
         return Err(CacheIntegrityError::new(
             "extract",
             format!(
-                "disallowed extract artifact `{rel}` (only `.lean` and `.llbc` files are permitted)"
+                "disallowed extract artifact `{rel}` (only `.lean`, `.llbc`, and `translation.json` files are permitted)"
             ),
         ));
     }
@@ -471,6 +560,16 @@ pub(super) fn verify_extract_entry(
         EXTRACT_CACHE_SCHEMA,
         |m: &ExtractCacheManifest| (&m.schema, &m.cache_key),
     )?;
+    validate_extract_manifest_meta(&manifest, expected_crates)?;
+    let verified_payloads = verify_and_read_payload_files(entry_dir, "extract", &manifest.files)?;
+    verify_manifest_translation_binding(&manifest, &verified_payloads)?;
+    Ok((manifest, verified_payloads))
+}
+
+fn validate_extract_manifest_meta(
+    manifest: &ExtractCacheManifest,
+    expected_crates: &[CachedCrateMeta],
+) -> Result<(), CacheIntegrityError> {
     if manifest.exit_code != 0 || manifest.timed_out {
         return Err(CacheIntegrityError::new(
             "extract",
@@ -488,8 +587,79 @@ pub(super) fn verify_extract_entry(
     for rel in manifest.files.keys() {
         validate_extract_payload_rel(rel, &allowed_slots)?;
     }
-    let verified_payloads = verify_and_read_payload_files(entry_dir, "extract", &manifest.files)?;
-    Ok((manifest, verified_payloads))
+    Ok(())
+}
+
+fn verify_manifest_translation_binding(
+    manifest: &ExtractCacheManifest,
+    verified_payloads: &PayloadEntries,
+) -> Result<(), CacheIntegrityError> {
+    if manifest.translation_json_schema_version != TRANSLATION_JSON_SCHEMA_VERSION {
+        return Err(CacheIntegrityError::new(
+            "extract",
+            format!(
+                "cached extract entry translation_json_schema_version `{}` != `{TRANSLATION_JSON_SCHEMA_VERSION}`",
+                manifest.translation_json_schema_version
+            ),
+        ));
+    }
+    let actual_digests = collect_translation_json_digests(&manifest.files);
+    if manifest.translation_json_sha256 != actual_digests {
+        return Err(CacheIntegrityError::new(
+            "extract",
+            "cached extract entry translation_json_sha256 metadata disagrees with payload files",
+        ));
+    }
+    verify_manifest_aeneas_version(manifest, &actual_digests, verified_payloads)
+}
+
+fn verify_manifest_aeneas_version(
+    manifest: &ExtractCacheManifest,
+    actual_digests: &BTreeMap<String, String>,
+    verified_payloads: &PayloadEntries,
+) -> Result<(), CacheIntegrityError> {
+    if actual_digests.is_empty() {
+        if manifest.aeneas_version.is_some() {
+            return Err(CacheIntegrityError::new(
+                "extract",
+                "cached extract entry records aeneas_version without any translation.json payload",
+            ));
+        }
+        return Ok(());
+    }
+    let Some(ver) = manifest
+        .aeneas_version
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return Err(CacheIntegrityError::new(
+            "extract",
+            "cached extract entry contains translation.json but is missing aeneas_version",
+        ));
+    };
+    verify_payload_aeneas_versions(ver, verified_payloads)
+}
+
+fn verify_payload_aeneas_versions(
+    expected_ver: &str,
+    verified_payloads: &PayloadEntries,
+) -> Result<(), CacheIntegrityError> {
+    for (rel, bytes) in verified_payloads {
+        if !is_translation_json_payload_rel(rel) {
+            continue;
+        }
+        let actual = extract_aeneas_version_from_bytes(rel, bytes)?;
+        if actual != expected_ver {
+            return Err(CacheIntegrityError::new(
+                "extract",
+                format!(
+                    "cached `{rel}` aeneas_version `{actual}` disagrees with manifest aeneas_version `{expected_ver}`"
+                ),
+            ));
+        }
+    }
+    Ok(())
 }
 
 pub(super) fn verify_model_entry(

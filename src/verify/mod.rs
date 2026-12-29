@@ -6,6 +6,10 @@ use crate::cache::{
     CacheIntegrityError, CacheLayerReport, CacheReport, ExtractCacheKeyInput, ExtractDepKeyEntry,
     VerificationScopeKeyInput, EXTRACT_CACHE_SCHEMA,
 };
+use crate::callsite::{
+    CallsiteEvaluationReport, CallsiteInventory, GroupDiagnosticsReport, LeanSubmoduleLayout,
+    VerificationReceipt, TRANSLATION_JSON_SCHEMA_VERSION,
+};
 use crate::cli::{ToolchainArgs, VerificationMode, VerifyArgs};
 use crate::comparator::{
     run_lake_comparator, ComparatorInput, ComparatorOutcome, ComparatorReport, ModelCacheContext,
@@ -80,6 +84,16 @@ pub struct VerifyReport {
     pub coverage: Option<CoverageReport>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub native_clamp_audit: Option<NativeClampAuditReport>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub callsite_inventory: Option<CallsiteInventory>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub callsite_evaluation: Option<CallsiteEvaluationReport>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub group_diagnostics: Option<GroupDiagnosticsReport>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub submodule_layout: Option<LeanSubmoduleLayout>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub receipt: Option<VerificationReceipt>,
     #[serde(default)]
     pub pending_obligations: Vec<PendingObligation>,
 }
@@ -126,6 +140,16 @@ pub struct InputDigests {
     pub native_clamp_adapter_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub native_clamp_adapter_sha256: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub translation_json_sha256: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub translation_json_schema_version: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub aeneas_version: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub branch_path_signature_version: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub callsite_inventory_sha256: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -425,6 +449,11 @@ fn build_initial_inputs(
         native_clamp_adapter_enabled: runtime.native_clamp_adapter_enabled,
         native_clamp_adapter_id: runtime.native_clamp_adapter_id.clone(),
         native_clamp_adapter_sha256: runtime.native_clamp_adapter_sha256.clone(),
+        translation_json_sha256: None,
+        translation_json_schema_version: None,
+        aeneas_version: None,
+        branch_path_signature_version: None,
+        callsite_inventory_sha256: None,
     }
 }
 
@@ -564,15 +593,37 @@ fn run_strict_or_critical(
             elaborated_type_constants: &cmp.elaborated_type_constants,
         })
     };
+    let callsite_out = if cmp.cache_integrity_error.is_some() {
+        None
+    } else {
+        Some(run_callsite_phase(&CallsitePhaseInput {
+            isolated_crate_dir: &isolated.crate_dir,
+            crate_ns: &crate_ns,
+            crate_rel_dir: &isolated.crate_rel_dir,
+            contract,
+            translation_json: extracted.translation_json.as_ref(),
+            extracted_decls: &extracted.extracted_decls,
+            proved_theorems: &cmp.proved_theorems,
+            runtime_profile: ctx.cfg.runtime.profile,
+        }))
+    };
+    attach_translation_digests(
+        &mut ctx.inputs,
+        extracted.translation_json.as_ref(),
+        callsite_out.as_ref().and_then(|c| c.inventory.as_ref()),
+    );
 
     Ok(assemble_strict_report(
         ctx,
         contract,
-        crate_name,
-        extract_code,
-        cmp,
-        coverage,
-        extracted.native_clamp_audit,
+        StrictReportInputs {
+            crate_name,
+            extract_code,
+            cmp,
+            coverage,
+            callsite_out,
+            native_clamp_audit: extracted.native_clamp_audit,
+        },
     ))
 }
 
@@ -677,6 +728,8 @@ fn build_model_cache_context<'a>(
 
 mod strict;
 use strict::*;
+mod callsite_phase;
+use callsite_phase::*;
 mod lightweight;
 use lightweight::*;
 mod helpers;

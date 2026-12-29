@@ -476,3 +476,226 @@ fn cache_report_helpers_and_key_validation_cover_variants() {
         .message
         .contains("invalid cache key"));
 }
+
+#[test]
+fn extract_cache_binds_and_verifies_translation_json_schema_and_digest() {
+    let tmp = TempDir::new().unwrap();
+    let cache_root = tmp.path().join("cache");
+    fs::create_dir(&cache_root).unwrap();
+    let iso_dir = tmp.path().join("iso_tj");
+    let lean_dir = iso_dir.join("proofs/lean");
+    fs::create_dir_all(lean_dir.join("Demo/Extraction")).unwrap();
+    fs::write(lean_dir.join("Demo/Extraction/Funs.lean"), b"def f := 1\n").unwrap();
+    fs::write(
+        lean_dir.join("translation.json"),
+        br#"{"crate":"demo","aeneas_version":"build-cfd79c8"}"#,
+    )
+    .unwrap();
+
+    let key = valid_hex_key('9');
+    let slots = vec![ExtractCrateSlot {
+        slot_id: "target".to_string(),
+        package_name: "demo",
+        crate_ident: "demo",
+        rel_dir: ".",
+        isolated_dir: &iso_dir,
+    }];
+    let stored = store_extract_cache(&cache_root, &key, &slots, &ok_cmd("ok")).unwrap();
+    assert_eq!(stored, CacheStoreOutcome::Published { verified_files: 2 });
+
+    let restore_dir = tmp.path().join("restored_tj");
+    fs::create_dir(&restore_dir).unwrap();
+    let restore_slots = vec![ExtractCrateSlot {
+        slot_id: "target".to_string(),
+        package_name: "demo",
+        crate_ident: "demo",
+        rel_dir: ".",
+        isolated_dir: &restore_dir,
+    }];
+    let hit = lookup_extract_cache(&cache_root, &key, &restore_slots).unwrap();
+    assert!(matches!(hit, ExtractCacheLookup::Hit(r) if r.verified_files == 2));
+    assert!(restore_dir.join("proofs/lean/translation.json").is_file());
+
+    let entry_dir = cache_root.join("extract/v1").join(&key);
+    let orig_manifest: ExtractCacheManifest =
+        serde_json::from_slice(&fs::read(entry_dir.join("entry.json")).unwrap()).unwrap();
+    assert_eq!(
+        orig_manifest.aeneas_version.as_deref(),
+        Some("build-cfd79c8")
+    );
+
+    let write_manifest = |m: &ExtractCacheManifest| {
+        let raw = serde_json::to_vec(m).unwrap();
+        fs::write(entry_dir.join("entry.json"), &raw).unwrap();
+        fs::write(entry_dir.join("entry.json.sha256"), sha256_bytes(&raw)).unwrap();
+    };
+
+    // Emptying or tampering schema version fails closed (no empty bypass).
+    let mut bad_schema = orig_manifest.clone();
+    bad_schema.translation_json_schema_version = String::new();
+    write_manifest(&bad_schema);
+    assert!(lookup_extract_cache(&cache_root, &key, &restore_slots)
+        .unwrap_err()
+        .message
+        .contains("translation_json_schema_version"));
+
+    bad_schema.translation_json_schema_version = "wrong/v99".to_string();
+    write_manifest(&bad_schema);
+    assert!(lookup_extract_cache(&cache_root, &key, &restore_slots)
+        .unwrap_err()
+        .message
+        .contains("translation_json_schema_version"));
+
+    // Emptying or tampering translation_json_sha256 fails closed (no empty bypass).
+    let mut bad_digest = orig_manifest.clone();
+    bad_digest.translation_json_sha256.clear();
+    write_manifest(&bad_digest);
+    assert!(lookup_extract_cache(&cache_root, &key, &restore_slots)
+        .unwrap_err()
+        .message
+        .contains("translation_json_sha256"));
+
+    bad_digest
+        .translation_json_sha256
+        .insert("target".to_string(), valid_hex_key('0'));
+    write_manifest(&bad_digest);
+    assert!(lookup_extract_cache(&cache_root, &key, &restore_slots)
+        .unwrap_err()
+        .message
+        .contains("translation_json_sha256"));
+
+    // Missing or mismatched aeneas_version fails closed.
+    let mut bad_ver = orig_manifest.clone();
+    bad_ver.aeneas_version = None;
+    write_manifest(&bad_ver);
+    assert!(lookup_extract_cache(&cache_root, &key, &restore_slots)
+        .unwrap_err()
+        .message
+        .contains("missing aeneas_version"));
+
+    bad_ver.aeneas_version = Some("build-other".to_string());
+    write_manifest(&bad_ver);
+    assert!(lookup_extract_cache(&cache_root, &key, &restore_slots)
+        .unwrap_err()
+        .message
+        .contains("disagrees with manifest aeneas_version"));
+
+    // Omitting required fields in entry.json fails serde deserialization (no #[serde(default)]).
+    let mut raw_obj: serde_json::Value = serde_json::to_value(&orig_manifest).unwrap();
+    raw_obj
+        .as_object_mut()
+        .unwrap()
+        .remove("translation_json_schema_version");
+    let raw_missing = serde_json::to_vec(&raw_obj).unwrap();
+    fs::write(entry_dir.join("entry.json"), &raw_missing).unwrap();
+    fs::write(
+        entry_dir.join("entry.json.sha256"),
+        sha256_bytes(&raw_missing),
+    )
+    .unwrap();
+    assert!(lookup_extract_cache(&cache_root, &key, &restore_slots)
+        .unwrap_err()
+        .message
+        .contains("malformed entry.json"));
+
+    // Storing a translation.json missing aeneas_version or malformed JSON fails closed.
+    let bad_iso = tmp.path().join("iso_bad_tj");
+    fs::create_dir_all(bad_iso.join("proofs/lean")).unwrap();
+    fs::write(
+        bad_iso.join("proofs/lean/translation.json"),
+        br#"{"crate":"demo"}"#,
+    )
+    .unwrap();
+    let bad_slots = vec![ExtractCrateSlot {
+        slot_id: "target".to_string(),
+        package_name: "demo",
+        crate_ident: "demo",
+        rel_dir: ".",
+        isolated_dir: &bad_iso,
+    }];
+    assert!(
+        store_extract_cache(&cache_root, &valid_hex_key('8'), &bad_slots, &ok_cmd("ok"))
+            .unwrap_err()
+            .message
+            .contains("missing a non-empty `aeneas_version`")
+    );
+    fs::write(bad_iso.join("proofs/lean/translation.json"), b"{not-json").unwrap();
+    assert!(
+        store_extract_cache(&cache_root, &valid_hex_key('7'), &bad_slots, &ok_cmd("ok"))
+            .unwrap_err()
+            .message
+            .contains("not valid JSON")
+    );
+
+    // Conflicting aeneas_version across two crate slots fails closed.
+    let slot_a = tmp.path().join("slot_a");
+    let slot_b = tmp.path().join("slot_b");
+    fs::create_dir_all(slot_a.join("proofs/lean")).unwrap();
+    fs::create_dir_all(slot_b.join("proofs/lean")).unwrap();
+    fs::write(
+        slot_a.join("proofs/lean/translation.json"),
+        br#"{"crate":"a","aeneas_version":"build-cfd79c8"}"#,
+    )
+    .unwrap();
+    fs::write(
+        slot_b.join("proofs/lean/translation.json"),
+        br#"{"crate":"b","aeneas_version":"build-different"}"#,
+    )
+    .unwrap();
+    let conflict_slots = vec![
+        ExtractCrateSlot {
+            slot_id: "dep_0_a".to_string(),
+            package_name: "a",
+            crate_ident: "a",
+            rel_dir: "a",
+            isolated_dir: &slot_a,
+        },
+        ExtractCrateSlot {
+            slot_id: "target".to_string(),
+            package_name: "b",
+            crate_ident: "b",
+            rel_dir: "b",
+            isolated_dir: &slot_b,
+        },
+    ];
+    assert!(store_extract_cache(
+        &cache_root,
+        &valid_hex_key('6'),
+        &conflict_slots,
+        &ok_cmd("ok")
+    )
+    .unwrap_err()
+    .message
+    .contains("inconsistent `aeneas_version`"));
+
+    // Spurious aeneas_version without any translation.json payload fails closed.
+    let no_tj_iso = tmp.path().join("iso_no_tj");
+    fs::create_dir_all(no_tj_iso.join("proofs/lean")).unwrap();
+    fs::write(no_tj_iso.join("proofs/lean/Lib.lean"), b"def x := 1\n").unwrap();
+    let no_tj_slots = vec![ExtractCrateSlot {
+        slot_id: "target".to_string(),
+        package_name: "demo",
+        crate_ident: "demo",
+        rel_dir: ".",
+        isolated_dir: &no_tj_iso,
+    }];
+    let no_tj_key = valid_hex_key('5');
+    store_extract_cache(&cache_root, &no_tj_key, &no_tj_slots, &ok_cmd("ok")).unwrap();
+    let no_tj_entry = cache_root.join("extract/v1").join(&no_tj_key);
+    let mut no_tj_manifest: ExtractCacheManifest =
+        serde_json::from_slice(&fs::read(no_tj_entry.join("entry.json")).unwrap()).unwrap();
+    no_tj_manifest.aeneas_version = Some("build-cfd79c8".to_string());
+    let raw_spurious = serde_json::to_vec(&no_tj_manifest).unwrap();
+    fs::write(no_tj_entry.join("entry.json"), &raw_spurious).unwrap();
+    fs::write(
+        no_tj_entry.join("entry.json.sha256"),
+        sha256_bytes(&raw_spurious),
+    )
+    .unwrap();
+    assert!(
+        lookup_extract_cache(&cache_root, &no_tj_key, &restore_slots)
+            .unwrap_err()
+            .message
+            .contains("without any translation.json payload")
+    );
+}

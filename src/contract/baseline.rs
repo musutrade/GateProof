@@ -54,7 +54,17 @@ pub(super) fn load_snapshot(base_dir: &Path, path: &Path) -> Result<ProtectedFil
     })
 }
 
-pub(super) fn resolve_contract_specs(base_dir: &Path, lean: &LeanConfig) -> Result<Vec<PathBuf>> {
+pub(super) fn resolve_contract_specs_with_modules(
+    base_dir: &Path,
+    lean: &LeanConfig,
+    spec_modules: &[crate::callsite::SpecModuleDecl],
+) -> Result<Vec<PathBuf>> {
+    let has_lean_specs = lean.spec.is_some() || !lean.specs.is_empty();
+    if has_lean_specs && !spec_modules.is_empty() {
+        bail!(
+            "formal contract cannot specify both `[lean].spec`/`[lean].specs` and `[[spec_modules]]`; declare spec files in one place"
+        );
+    }
     let mut specs = Vec::new();
     if let Some(single) = &lean.spec {
         specs.push(resolve_rel(base_dir, single));
@@ -62,8 +72,13 @@ pub(super) fn resolve_contract_specs(base_dir: &Path, lean: &LeanConfig) -> Resu
     for path in &lean.specs {
         specs.push(resolve_rel(base_dir, path));
     }
+    if !spec_modules.is_empty() {
+        for m in spec_modules {
+            specs.push(resolve_rel(base_dir, &m.file));
+        }
+    }
     if specs.is_empty() {
-        bail!("formal contract must declare at least one Lean spec file under `[lean].specs`");
+        bail!("formal contract must declare at least one Lean spec file under `[lean].specs` or `[[spec_modules]]`");
     }
     Ok(specs)
 }
@@ -164,6 +179,15 @@ pub fn verify_against_baseline_with_build(
     check_axioms_and_scope(baseline, cand, effective_build, &mut violations);
     check_prelude_and_helpers(baseline, cand, &mut violations);
     check_theorems_and_obligations(baseline, cand, &mut violations);
+    crate::callsite::check_callsite_policy_against_baseline(
+        &baseline.callsite_policy,
+        &cand.callsite_policy,
+        &baseline.callsites,
+        &cand.callsites,
+        &baseline.spec_modules,
+        &cand.spec_modules,
+        &mut violations,
+    );
     check_waivers_against_baseline(baseline, cand, &mut violations);
 
     BaselineAudit {

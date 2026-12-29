@@ -75,36 +75,40 @@ pub(super) fn build_strict_extract_or_assemble_failure(
     })
 }
 
+pub(super) struct StrictReportInputs {
+    pub(super) crate_name: String,
+    pub(super) extract_code: Option<i32>,
+    pub(super) cmp: ComparatorOutcome,
+    pub(super) coverage: Option<CoverageReport>,
+    pub(super) callsite_out: Option<CallsitePhaseOutput>,
+    pub(super) native_clamp_audit: Option<NativeClampAuditReport>,
+}
+
 pub(super) fn assemble_strict_report(
     ctx: VerifyContext<'_>,
     contract: &ResolvedContract,
-    crate_name: String,
-    extract_code: Option<i32>,
-    cmp: ComparatorOutcome,
-    coverage: Option<CoverageReport>,
-    native_clamp_audit: Option<NativeClampAuditReport>,
+    inputs: StrictReportInputs,
 ) -> VerifyReport {
+    let StrictReportInputs {
+        crate_name,
+        extract_code,
+        cmp,
+        coverage,
+        callsite_out,
+        native_clamp_audit,
+    } = inputs;
     let mut errors = cmp.report.errors.clone();
     let mut pending = Vec::new();
     let mut structured = cmp.static_diagnostics.clone();
-    if let Some(ref cache_err) = cmp.cache_integrity_error {
-        structured.push(simple_diag(
-            DiagnosticStage::Lean,
-            RootCauseCategory::CacheIntegrityError,
-            cache_err.to_string(),
-        ));
-    } else if structured.is_empty() && !cmp.report.solution_okay {
-        structured.extend(classify_lean_diagnostics(
-            &cmp.command_output.combined(),
-            cmp.report.exit_code,
-            DiagnosticStage::Lean,
-        ));
-    }
-    if let Some(ref cov) = coverage {
-        errors.extend(cov.errors.clone());
-        pending.extend(cov.pending_obligations.clone());
-        structured.extend(collect_coverage_diagnostics(cov));
-    }
+    collect_strict_comparator_and_coverage_diags(
+        &cmp,
+        coverage.as_ref(),
+        &mut errors,
+        &mut pending,
+        &mut structured,
+    );
+    let (callsite_inventory, callsite_evaluation, callsite_ok) =
+        merge_callsite_phase_outcome(callsite_out, &mut errors, &mut structured);
 
     let stages = build_strict_stages(
         ctx.cfg.mode,
@@ -118,11 +122,23 @@ pub(super) fn assemble_strict_report(
     let passed = cmp.cache_integrity_error.is_none()
         && errors.is_empty()
         && coverage_ok
+        && callsite_ok
         && !cmp.theorems.is_empty();
+    let group_diagnostics = build_strict_group_diagnostics(
+        ctx.cfg.mode,
+        contract,
+        &cmp,
+        callsite_inventory.as_ref(),
+        callsite_evaluation.as_ref(),
+        passed,
+    );
+    let receipt =
+        build_verification_receipt(ctx.cfg.mode, ctx.cfg.runtime.profile, passed, &ctx.inputs);
+    let submodule_layout = cmp.submodule_layout;
     let diag_text = tail_chars(&cmp.command_output.combined(), DIAGNOSTICS_TAIL_BYTES);
     let lean_code = cmp.report.exit_code;
 
-    build_report_from_parts(ReportParts {
+    let mut report = build_report_from_parts(ReportParts {
         cfg: ctx.cfg,
         crate_name,
         passed,
@@ -145,7 +161,58 @@ pub(super) fn assemble_strict_report(
         pending_obligations: pending,
         required_theorems: contract.theorems.len(),
         started: ctx.started,
-    })
+    });
+    report.callsite_inventory = callsite_inventory;
+    report.callsite_evaluation = callsite_evaluation;
+    report.group_diagnostics = Some(group_diagnostics);
+    report.submodule_layout = submodule_layout;
+    report.receipt = Some(receipt);
+    report
+}
+
+fn collect_strict_comparator_and_coverage_diags(
+    cmp: &ComparatorOutcome,
+    coverage: Option<&CoverageReport>,
+    errors: &mut Vec<String>,
+    pending: &mut Vec<PendingObligation>,
+    structured: &mut Vec<StructuredDiagnostic>,
+) {
+    if let Some(ref cache_err) = cmp.cache_integrity_error {
+        structured.push(simple_diag(
+            DiagnosticStage::Lean,
+            RootCauseCategory::CacheIntegrityError,
+            cache_err.to_string(),
+        ));
+    } else if structured.is_empty() && !cmp.report.solution_okay {
+        structured.extend(classify_lean_diagnostics(
+            &cmp.command_output.combined(),
+            cmp.report.exit_code,
+            DiagnosticStage::Lean,
+        ));
+    }
+    if let Some(cov) = coverage {
+        errors.extend(cov.errors.clone());
+        pending.extend(cov.pending_obligations.clone());
+        structured.extend(collect_coverage_diagnostics(cov));
+    }
+}
+
+fn merge_callsite_phase_outcome(
+    callsite_out: Option<CallsitePhaseOutput>,
+    errors: &mut Vec<String>,
+    structured: &mut Vec<StructuredDiagnostic>,
+) -> (
+    Option<crate::callsite::CallsiteInventory>,
+    Option<crate::callsite::CallsiteEvaluationReport>,
+    bool,
+) {
+    let Some(cs) = callsite_out else {
+        return (None, None, true);
+    };
+    let ok = cs.errors.is_empty() && cs.evaluation.as_ref().is_none_or(|e| e.passed);
+    errors.extend(cs.errors);
+    structured.extend(cs.diagnostics);
+    (cs.inventory, cs.evaluation, ok)
 }
 
 pub(super) fn build_strict_stages(
