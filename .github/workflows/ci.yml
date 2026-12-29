@@ -52,7 +52,7 @@ jobs:
         with:
           components: llvm-tools-preview
 
-      - name: Run diff-scoped CRAP gate (PR, fail-closed CRAP <= 30)
+      - name: Run diff-scoped CRAP gate (PR, fail-closed CRAP <= 10)
         if: github.event_name == 'pull_request'
         run: |
           python3 scripts/run_crap_gate.py \
@@ -61,12 +61,12 @@ jobs:
             --cache-root "$RUNNER_TEMP/gateproof-tools" \
             --output "$RUNNER_TEMP/crap-gate-report.json"
 
-      - name: Run full repository CRAP audit (main push)
+      - name: Run full repository CRAP gate (main push, fail-closed CRAP <= 10)
         if: github.event_name != 'pull_request'
         run: |
           python3 scripts/run_crap_gate.py \
             --full \
-            --report-only \
+            --enforce \
             --cache-root "$RUNNER_TEMP/gateproof-tools" \
             --output "$RUNNER_TEMP/crap-gate-report.json"
 

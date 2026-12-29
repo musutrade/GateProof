@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""Enforce deterministic Rust module size and lint-suppression guardrails.
+"""Enforce deterministic Rust module size and zero lint-suppression guardrails.
 
-Keeps production source files modular and prevents creeping clippy suppressions
-independently of the upcoming CRAP collector gate (GateProbes#111).
+Keeps production source files modular and forbids any #[allow(...)], #![allow(...)],
+or #[expect(...)] suppression across both src/ and tests/.
 """
 
 from __future__ import annotations
@@ -14,10 +14,12 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 SRC_DIR = ROOT / "src"
+TESTS_DIR = ROOT / "tests"
 
 DEFAULT_MAX_PROD_LINES = 850
-DEFAULT_MAX_TOO_MANY_ARGS = 0
-TOO_MANY_ARGS_RE = re.compile(r"#\[allow\([^]]*clippy::too_many_arguments[^]]*\)\]")
+DEFAULT_MAX_LINT_SUPPRESSIONS = 0
+LINT_SUPPRESSION_RE = re.compile(r"#!?\s*\[\s*(?:allow|expect)\s*\(")
+TOO_MANY_ARGS_RE = re.compile(r"#!?\s*\[\s*(?:allow|expect)\s*\([^]]*clippy::too_many_arguments[^]]*\)\]")
 
 
 def is_test_file(path: Path) -> bool:
@@ -38,8 +40,14 @@ def main() -> int:
     parser.add_argument(
         "--max-too-many-args",
         type=int,
-        default=DEFAULT_MAX_TOO_MANY_ARGS,
-        help=f"Maximum allowed #[allow(clippy::too_many_arguments)] occurrences across src/ (default: {DEFAULT_MAX_TOO_MANY_ARGS})",
+        default=DEFAULT_MAX_LINT_SUPPRESSIONS,
+        help=f"Maximum allowed clippy::too_many_arguments suppressions across src/ and tests/ (default: {DEFAULT_MAX_LINT_SUPPRESSIONS})",
+    )
+    parser.add_argument(
+        "--max-lint-suppressions",
+        type=int,
+        default=DEFAULT_MAX_LINT_SUPPRESSIONS,
+        help=f"Maximum allowed #[allow]/#![allow]/#[expect] occurrences across src/ and tests/ (default: {DEFAULT_MAX_LINT_SUPPRESSIONS})",
     )
     parser.add_argument(
         "--warn-only-size",
@@ -49,19 +57,32 @@ def main() -> int:
     args = parser.parse_args()
 
     oversized: list[tuple[int, Path]] = []
-    too_many_args_hits: list[tuple[Path, int]] = []
+    too_many_args_hits: list[tuple[Path, int, str]] = []
+    suppression_hits: list[tuple[Path, int, str]] = []
     prod_files = 0
+    scanned_files = 0
 
-    for path in sorted(SRC_DIR.rglob("*.rs")):
+    rs_files: list[Path] = []
+    for scan_dir in (SRC_DIR, TESTS_DIR):
+        if scan_dir.is_dir():
+            rs_files.extend(sorted(scan_dir.rglob("*.rs")))
+
+    for path in rs_files:
         text = path.read_text(encoding="utf-8")
         lines = text.splitlines()
         rel = path.relative_to(ROOT)
+        scanned_files += 1
 
         for lineno, line in enumerate(lines, 1):
+            stripped = line.lstrip()
+            if stripped.startswith("//"):
+                continue
+            if LINT_SUPPRESSION_RE.search(line):
+                suppression_hits.append((rel, lineno, stripped))
             if TOO_MANY_ARGS_RE.search(line):
-                too_many_args_hits.append((rel, lineno))
+                too_many_args_hits.append((rel, lineno, stripped))
 
-        if is_test_file(path):
+        if not path.is_relative_to(SRC_DIR) or is_test_file(path):
             continue
 
         prod_files += 1
@@ -77,6 +98,15 @@ def main() -> int:
         if not args.warn_only_size:
             failed = True
 
+    if len(suppression_hits) > args.max_lint_suppressions:
+        print(
+            f"ERROR: lint suppression count regressed (#[allow]/#![allow]/#[expect]): "
+            f"{len(suppression_hits)} > {args.max_lint_suppressions}"
+        )
+        for rel, lineno, content in suppression_hits:
+            print(f"  {rel}:{lineno}: {content}")
+        failed = True
+
     if len(too_many_args_hits) > args.max_too_many_args:
         print(
             f"ERROR: #[allow(clippy::too_many_arguments)] count regressed: "
@@ -85,8 +115,9 @@ def main() -> int:
         failed = True
 
     print(
-        f"module-hygiene: checked {prod_files} production file(s); "
+        f"module-hygiene: checked {prod_files} production file(s) ({scanned_files} total in src/ + tests/); "
         f"oversized={len(oversized)} (limit={args.max_prod_lines}); "
+        f"lint_suppressions={len(suppression_hits)} (limit={args.max_lint_suppressions}); "
         f"too_many_arguments={len(too_many_args_hits)} (limit={args.max_too_many_args})"
     )
     return 1 if failed else 0

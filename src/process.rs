@@ -203,37 +203,36 @@ pub fn build_isolated_cargo_env(
     Ok(env)
 }
 
-#[cfg(unix)]
 fn link_isolated_hax_tools(iso_xdg_cache: &Path, hax_tools_src: &Path) -> Result<()> {
-    let hax_dir = iso_xdg_cache.join("hax");
-    fs::create_dir_all(&hax_dir)
-        .with_context(|| format!("failed to create {}", hax_dir.display()))?;
-    let link_path = hax_dir.join("tools");
-    if let Ok(meta) = fs::symlink_metadata(&link_path) {
-        if meta.file_type().is_symlink() {
-            if fs::read_link(&link_path).ok().as_deref() == Some(hax_tools_src) {
-                return Ok(());
+    #[cfg(unix)]
+    {
+        let hax_dir = iso_xdg_cache.join("hax");
+        fs::create_dir_all(&hax_dir)
+            .with_context(|| format!("failed to create {}", hax_dir.display()))?;
+        let link_path = hax_dir.join("tools");
+        if let Ok(meta) = fs::symlink_metadata(&link_path) {
+            if meta.file_type().is_symlink() {
+                if fs::read_link(&link_path).ok().as_deref() == Some(hax_tools_src) {
+                    return Ok(());
+                }
+                fs::remove_file(&link_path)?;
+            } else {
+                bail!(
+                    "unexpected non-symlink at isolated hax tools path {}",
+                    link_path.display()
+                );
             }
-            fs::remove_file(&link_path)?;
-        } else {
-            bail!(
-                "unexpected non-symlink at isolated hax tools path {}",
-                link_path.display()
-            );
         }
+        std::os::unix::fs::symlink(hax_tools_src, &link_path).with_context(|| {
+            format!(
+                "failed to symlink isolated hax tools {} -> {}",
+                link_path.display(),
+                hax_tools_src.display()
+            )
+        })?;
     }
-    std::os::unix::fs::symlink(hax_tools_src, &link_path).with_context(|| {
-        format!(
-            "failed to symlink isolated hax tools {} -> {}",
-            link_path.display(),
-            hax_tools_src.display()
-        )
-    })?;
-    Ok(())
-}
-
-#[cfg(not(unix))]
-fn link_isolated_hax_tools(_iso_xdg_cache: &Path, _hax_tools_src: &Path) -> Result<()> {
+    #[cfg(not(unix))]
+    let _ = (iso_xdg_cache, hax_tools_src);
     Ok(())
 }
 
@@ -280,26 +279,24 @@ fn run_command_impl(
     })
 }
 
-#[cfg(unix)]
 fn configure_process_group(cmd: &mut Command) {
-    use std::os::unix::process::CommandExt;
-    cmd.process_group(0);
-}
-
-#[cfg(not(unix))]
-fn configure_process_group(_cmd: &mut Command) {}
-
-#[cfg(unix)]
-fn kill_process_tree(child: &mut Child) {
-    let pgid = rustix::process::Pid::from_child(child);
-    if !pgid.is_init() {
-        let _ = rustix::process::kill_process_group(pgid, rustix::process::Signal::KILL);
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
     }
-    let _ = child.kill();
+    #[cfg(not(unix))]
+    let _ = cmd;
 }
 
-#[cfg(not(unix))]
 fn kill_process_tree(child: &mut Child) {
+    #[cfg(unix)]
+    {
+        let pgid = rustix::process::Pid::from_child(child);
+        if !pgid.is_init() {
+            let _ = rustix::process::kill_process_group(pgid, rustix::process::Signal::KILL);
+        }
+    }
     let _ = child.kill();
 }
 

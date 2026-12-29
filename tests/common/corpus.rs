@@ -86,9 +86,17 @@ pub fn materialize_corpus_case_with_pins(
     pins: &CorpusRuntimePins<'_>,
 ) -> Result<()> {
     if let Some((sib_name, sib_src)) = case.extra_sibling_crate {
-        return materialize_two_crate_workspace(
-            case, dir, sib_name, sib_src, mutated, profile, mode, pins,
-        );
+        let ctx = TwoCrateWorkspaceCtx {
+            case,
+            dir,
+            sib_name,
+            sib_src,
+            mutated,
+            profile,
+            mode,
+            pins,
+        };
+        return materialize_two_crate_workspace(&ctx);
     }
     fs::create_dir_all(dir.join("src"))?;
     fs::create_dir_all(dir.join("proofs"))?;
@@ -130,17 +138,28 @@ pub fn materialize_corpus_case_with_pins(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
-fn materialize_two_crate_workspace(
-    case: &CorpusCase,
-    dir: &Path,
-    sib_name: &str,
-    sib_src: &str,
+struct TwoCrateWorkspaceCtx<'a> {
+    case: &'a CorpusCase,
+    dir: &'a Path,
+    sib_name: &'a str,
+    sib_src: &'a str,
     mutated: bool,
     profile: RuntimeProfile,
     mode: VerificationMode,
-    pins: &CorpusRuntimePins<'_>,
-) -> Result<()> {
+    pins: &'a CorpusRuntimePins<'a>,
+}
+
+fn materialize_two_crate_workspace(ctx: &TwoCrateWorkspaceCtx<'_>) -> Result<()> {
+    let TwoCrateWorkspaceCtx {
+        case,
+        dir,
+        sib_name,
+        sib_src,
+        mutated,
+        profile,
+        mode,
+        pins,
+    } = ctx;
     fs::create_dir_all(dir.join("consumer/src"))?;
     fs::create_dir_all(dir.join("consumer/proofs"))?;
     fs::create_dir_all(dir.join(format!("{sib_name}/src")))?;
@@ -152,7 +171,7 @@ fn materialize_two_crate_workspace(
         dir.join(format!("{sib_name}/Cargo.toml")),
         format!("[package]\nname = \"{sib_name}\"\nversion = \"0.1.0\"\nedition = \"2021\"\n"),
     )?;
-    let effective_sib = if mutated {
+    let effective_sib = if *mutated {
         case.extra_negative_files
             .first()
             .map(|(_, s)| *s)
@@ -168,7 +187,7 @@ fn materialize_two_crate_workspace(
             case.crate_name
         ),
     )?;
-    let effective_consumer = if mutated && case.extra_negative_files.is_empty() {
+    let effective_consumer = if *mutated && case.extra_negative_files.is_empty() {
         case.rust_negative.unwrap_or(case.rust_positive)
     } else {
         case.rust_positive
@@ -180,7 +199,7 @@ fn materialize_two_crate_workspace(
             .unwrap_or("theorem placeholder : True := trivial\n#print axioms placeholder\n"),
     )?;
     if mode.is_strict_or_higher() {
-        let contract = render_case_contract(case, profile, mode, pins);
+        let contract = render_case_contract(case, *profile, *mode, pins);
         fs::write(dir.join("consumer/proofs/formal-contract.toml"), contract)?;
     }
     Ok(())

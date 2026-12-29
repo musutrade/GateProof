@@ -3,10 +3,11 @@
 
 Supports:
   - Diff-scoped PR gate (`--diff-base origin/main`): enforces exact Core policy
-    (`risk.crap <= 30` from `.harness-gate/crap-policy.json`) on every added or
+    (`risk.crap <= 10` from `.harness-gate/crap-policy.json`) on every added or
     modified production function under `src/`.
-  - Full repository audit (`--full`): measures every production function across
-    unit + contract tests, executes signed `harness-gate quality compile/collect/evaluate`,
+  - Full repository audit (`--full`): enforces exact Core policy
+    (`risk.crap <= 10`) across every production function measured by unit +
+    contract tests, executes signed `harness-gate quality compile/collect/evaluate`,
     and prints CRAP / coverage hotspots.
 
 All policy evaluation authority remains strictly in `harness-gate` Core.
@@ -640,10 +641,14 @@ def summarize_collection(collection: dict, top_n: int = 15) -> dict:
             c, t, cov_pct = 0, 0, -1.0
         crap_v = mmap.get("risk.crap")
         if crap_v and crap_v.get("type") == "rational":
-            crap_f = float(Fraction(crap_v["numerator"], crap_v["denominator"]))
+            crap_exact = Fraction(crap_v["numerator"], crap_v["denominator"])
+            crap_f = float(crap_exact)
             rows.append(
                 {
                     "crap": round(crap_f, 2),
+                    "exceeds_10": crap_exact > 10,
+                    "exceeds_8": crap_exact > 8,
+                    "exceeds_5": crap_exact > 5,
                     "cc": cc,
                     "cov_pct": round(cov_pct, 1),
                     "covered_lines": c,
@@ -656,6 +661,13 @@ def summarize_collection(collection: dict, top_n: int = 15) -> dict:
         else:
             na_count += 1
     rows.sort(key=lambda r: (r["crap"], r["cc"]), reverse=True)
+    crap_gt_10 = sum(1 for r in rows if r["exceeds_10"])
+    crap_gt_8 = sum(1 for r in rows if r["exceeds_8"])
+    crap_gt_5 = sum(1 for r in rows if r["exceeds_5"])
+    for r in rows:
+        r.pop("exceeds_10", None)
+        r.pop("exceeds_8", None)
+        r.pop("exceeds_5", None)
     return {
         "total_functions": len(collection.get("evidence", [])),
         "measured_crap_functions": len(rows),
@@ -663,9 +675,9 @@ def summarize_collection(collection: dict, top_n: int = 15) -> dict:
         "covered_lines": tot_cov,
         "total_lines": tot_lines,
         "line_coverage_pct": round(100.0 * tot_cov / tot_lines, 2) if tot_lines else 0.0,
-        "crap_gt_30": sum(1 for r in rows if r["crap"] > 30),
-        "crap_gt_20": sum(1 for r in rows if r["crap"] > 20),
-        "crap_gt_10": sum(1 for r in rows if r["crap"] > 10),
+        "crap_gt_10": crap_gt_10,
+        "crap_gt_8": crap_gt_8,
+        "crap_gt_5": crap_gt_5,
         "top_hotspots": rows[:top_n],
     }
 
@@ -685,12 +697,12 @@ def main() -> int:
     parser.add_argument(
         "--enforce",
         action="store_true",
-        help="Exit non-zero if Core policy evaluation fails (default on --diff-base).",
+        help="Exit non-zero if Core policy evaluation fails (default for both --diff-base and --full).",
     )
     parser.add_argument(
         "--report-only",
         action="store_true",
-        help="Do not fail on legacy CRAP policy violations (still fails on capture/collect/integrity errors).",
+        help="Advisory mode: do not fail on CRAP policy violations (still fails on capture/collect/integrity errors).",
     )
     parser.add_argument("--core", type=Path, help="Explicit harness-gate binary path.")
     parser.add_argument("--plugin-dir", type=Path, help="Explicit unpacked rust-source-risk 0.4.0 dir.")
@@ -703,9 +715,7 @@ def main() -> int:
     parser.add_argument("--output", type=Path, help="Optional path to write summary + Core report JSON.")
     args = parser.parse_args()
 
-    enforce = args.enforce or (bool(args.diff_base) and not args.report_only)
-    if args.report_only:
-        enforce = False
+    enforce = not args.report_only
 
     changed_spans: dict[str, list[list[int]]] | None = None
     if args.diff_base:
@@ -829,12 +839,13 @@ def main() -> int:
             f"functions={metrics_summary['total_functions']}, "
             f"line_cov={metrics_summary['line_coverage_pct']}% "
             f"({metrics_summary['covered_lines']}/{metrics_summary['total_lines']}), "
-            f"CRAP>30={metrics_summary['crap_gt_30']}, "
-            f"CRAP>20={metrics_summary['crap_gt_20']}, "
+            f"CRAP>10={metrics_summary['crap_gt_10']}, "
+            f"CRAP>8={metrics_summary['crap_gt_8']}, "
+            f"CRAP>5={metrics_summary['crap_gt_5']}, "
             f"core_exit={eval_rc}"
         )
         for row in metrics_summary["top_hotspots"]:
-            marker = "!!" if row["crap"] > 30 else "  "
+            marker = "!!" if row["crap"] > 10 else "  "
             print(
                 f"  {marker} CRAP={row['crap']:>6.2f} | CC={row['cc']:>2} | "
                 f"cov={row['cov_pct']:>5.1f}% ({row['covered_lines']:>3}/{row['total_lines']:<3}) | "
@@ -850,8 +861,8 @@ def main() -> int:
 
         if enforce and eval_rc != 0:
             print(
-                f"ERROR: harness-gate Core rejected CRAP policy (exit={eval_rc}, "
-                f"CRAP>30={metrics_summary['crap_gt_30']}).",
+                f"ERROR: harness-gate Core rejected CRAP <= 10 policy (exit={eval_rc}, "
+                f"CRAP>10={metrics_summary['crap_gt_10']}).",
                 file=sys.stderr,
             )
             return eval_rc

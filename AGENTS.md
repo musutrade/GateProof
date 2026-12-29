@@ -21,9 +21,9 @@
 
 - **Fail-closed formal verification**: Never count `not_run`/`not_applicable` as passed, never weaken mode/axioms/baselines, and never reuse cached verdicts (`cache.verdicts_cached = false`).
 - **Keep production files small**: Every production `src/**/*.rs` file must stay **<= 850 lines** (enforced by `python3 scripts/check_module_hygiene.py`). Put unit tests in sibling `tests.rs` files rather than appending hundreds of test lines to production files.
-- **Zero `too_many_arguments` suppressions**: `#[allow(clippy::too_many_arguments)]` is forbidden (`0` allowed, enforced by `scripts/check_module_hygiene.py`); use explicit context/request structs instead.
-- **Cognitive complexity**: Keep `clippy.toml` (`cognitive-complexity-threshold = 10`) clean under `cargo clippy --locked --all-targets -- -D warnings`.
-- **CRAP Gate (active, `rust-source-risk 0.4.0` + `harness-gate 0.15.2`)**: Every changed or added production function on PRs must satisfy exact **CRAP `<= 30`** under `.harness-gate/crap-policy.json` (enforced by `scripts/run_crap_gate.py --diff-base origin/main --enforce`).
+- **Zero lint suppressions**: `#[allow(...)]`, `#![allow(...)]`, and `#[expect(...)]` are forbidden across both `src/` and `tests/` (`0` allowed, enforced by `scripts/check_module_hygiene.py`); use explicit context/request structs instead.
+- **Cognitive complexity**: `Cargo.toml` enforces `[lints.clippy] cognitive_complexity = "deny"` with `clippy.toml` (`cognitive-complexity-threshold = 10`) under `cargo clippy --locked --all-targets -- -D warnings`.
+- **CRAP Gate (active, `rust-source-risk 0.4.0` + `harness-gate 0.15.2`)**: Every production function across the repository must satisfy exact **CRAP `<= 10`** under `.harness-gate/crap-policy.json` (enforced by default in both `scripts/run_crap_gate.py --diff-base origin/main --enforce` on PRs and `scripts/run_crap_gate.py --full --enforce` on `main`).
 
 ## Standard Validation Commands
 
@@ -34,8 +34,8 @@ python3 scripts/check_module_hygiene.py
 cargo test --locked
 cargo build --locked --release
 
-# GateHouse flow & CRAP gate (diff-scoped PR enforcement / full audit)
+# GateHouse flow & CRAP gate (strict CRAP <= 10 default enforcement)
 harness-gate config check
 python3 scripts/run_crap_gate.py --diff-base origin/main --enforce
-python3 scripts/run_crap_gate.py --full --report-only
+python3 scripts/run_crap_gate.py --full --enforce
 ```
