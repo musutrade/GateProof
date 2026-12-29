@@ -197,20 +197,20 @@ pub fn run_verify(args: &VerifyArgs, toolchain_args: &ToolchainArgs) -> Result<V
             RootCauseCategory::BaselineViolation,
             cfg_err.clone(),
         );
-        return Ok(build_early_failure(
-            &cfg,
-            cfg.package.as_deref().unwrap_or("unknown"),
+        return Ok(build_early_failure(EarlyFailureInput {
+            cfg: &cfg,
+            crate_name: cfg.package.as_deref().unwrap_or("unknown"),
             inputs,
-            initial_cache_report,
+            cache: initial_cache_report,
             doctor,
-            runtime_inspection.report,
+            runtime: runtime_inspection.report,
             baseline_audit,
-            0,
-            vec![cfg_err.clone()],
-            vec![diag],
-            cfg_err.clone(),
+            required_count: 0,
+            errors: vec![cfg_err.clone()],
+            structured: vec![diag],
+            diagnostics: cfg_err.clone(),
             started,
-        ));
+        }));
     }
 
     let (prelude_text, prelude_source, prelude_sha) = load_prelude(&cfg)?;
@@ -267,20 +267,20 @@ pub fn run_verify(args: &VerifyArgs, toolchain_args: &ToolchainArgs) -> Result<V
                     RootCauseCategory::CacheIntegrityError,
                     msg.clone(),
                 );
-                return Ok(build_early_failure(
-                    &cfg,
-                    cfg.package.as_deref().unwrap_or("unknown"),
+                return Ok(build_early_failure(EarlyFailureInput {
+                    cfg: &cfg,
+                    crate_name: cfg.package.as_deref().unwrap_or("unknown"),
                     inputs,
-                    bad_cache,
+                    cache: bad_cache,
                     doctor,
-                    runtime_inspection.report,
+                    runtime: runtime_inspection.report,
                     baseline_audit,
-                    cfg.required_theorems.len(),
-                    vec![msg.clone()],
-                    vec![diag],
-                    msg,
+                    required_count: cfg.required_theorems.len(),
+                    errors: vec![msg.clone()],
+                    structured: vec![diag],
+                    diagnostics: msg,
                     started,
-                ));
+                }));
             }
             (Some(raw_dir.clone()), CacheReport::enabled(raw_dir))
         }
@@ -441,20 +441,20 @@ fn run_strict_or_critical(
             RootCauseCategory::ForbiddenConstruct,
             starter_err.clone(),
         );
-        return Ok(build_early_failure(
-            ctx.cfg,
-            &crate_name,
-            ctx.inputs,
-            ctx.cache_report,
-            ctx.doctor,
-            ctx.runtime_inspection.report,
-            ctx.baseline_audit,
-            contract.theorems.len(),
-            vec![starter_err.clone()],
-            vec![diag],
-            starter_err,
-            ctx.started,
-        ));
+        return Ok(build_early_failure(EarlyFailureInput {
+            cfg: ctx.cfg,
+            crate_name: &crate_name,
+            inputs: ctx.inputs,
+            cache: ctx.cache_report,
+            doctor: ctx.doctor,
+            runtime: ctx.runtime_inspection.report,
+            baseline_audit: ctx.baseline_audit,
+            required_count: contract.theorems.len(),
+            errors: vec![starter_err.clone()],
+            structured: vec![diag],
+            diagnostics: starter_err,
+            started: ctx.started,
+        }));
     }
 
     let extract_key = compute_extract_key_if_cached(&ctx, &isolated)?;
@@ -486,14 +486,16 @@ fn run_strict_or_critical(
         finalize_verification_scope_key(&mut ctx);
         return Ok(build_strict_extract_or_assemble_failure(
             ctx,
-            contract,
-            &crate_name,
-            &isolated.crate_dir,
-            extract_code,
-            extracted.extract_output,
-            extracted.assembly_error,
-            extracted.external_def_diagnostics,
-            extracted.native_clamp_audit,
+            StrictExtractFailure {
+                contract,
+                crate_name: &crate_name,
+                crate_dir: &isolated.crate_dir,
+                extract_code,
+                extract_output: extracted.extract_output,
+                assembly_error: extracted.assembly_error,
+                external_diags: extracted.external_def_diagnostics,
+                native_clamp_audit: extracted.native_clamp_audit,
+            },
         ));
     };
 
@@ -550,17 +552,17 @@ fn run_strict_or_critical(
     let coverage = if cmp.cache_integrity_error.is_some() {
         None
     } else {
-        run_coverage_phase(
-            &isolated.crate_dir,
-            &crate_ns,
-            &isolated.crate_rel_dir,
-            &cfg_filter,
+        run_coverage_phase(&CoveragePhaseInput {
+            isolated_crate_dir: &isolated.crate_dir,
+            crate_ns: &crate_ns,
+            crate_rel_dir: &isolated.crate_rel_dir,
+            cfg_filter: &cfg_filter,
             contract,
-            ctx.cfg.baseline_contract.as_ref(),
-            &extracted.extracted_decls,
-            &cmp.proved_theorems,
-            &cmp.elaborated_type_constants,
-        )
+            baseline_contract: ctx.cfg.baseline_contract.as_ref(),
+            extracted_decls: &extracted.extracted_decls,
+            proved_theorems: &cmp.proved_theorems,
+            elaborated_type_constants: &cmp.elaborated_type_constants,
+        })
     };
 
     Ok(assemble_strict_report(

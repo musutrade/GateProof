@@ -74,17 +74,27 @@ pub(super) fn sha256_file_streaming(path: &Path) -> io::Result<String> {
     Ok(format!("{:x}", hasher.finalize()))
 }
 
-#[allow(clippy::too_many_arguments)]
+pub(super) struct LegacyBundlePins<'a> {
+    pub(super) actual_manifest_sha: Option<&'a str>,
+    pub(super) actual_bundle_sha: Option<&'a str>,
+    pub(super) actual_lean_toolchain: Option<&'a str>,
+    pub(super) declared_packages: &'a BTreeMap<String, String>,
+    pub(super) bundle_root: &'a Path,
+}
+
 pub(super) fn verify_legacy_pins(
     cfg: &ResolvedRuntimeConfig,
-    actual_manifest_sha: Option<&str>,
-    actual_bundle_sha: Option<&str>,
-    actual_lean_toolchain: Option<&str>,
-    declared_packages: &BTreeMap<String, String>,
-    bundle_root: &Path,
+    pins: &LegacyBundlePins<'_>,
     errors: &mut Vec<String>,
     diagnostics: &mut Vec<StructuredDiagnostic>,
 ) {
+    let &LegacyBundlePins {
+        actual_manifest_sha,
+        actual_bundle_sha,
+        actual_lean_toolchain,
+        declared_packages,
+        bundle_root,
+    } = pins;
     check_pin(
         "runtime manifest_sha256",
         cfg.pinned_manifest_sha256.as_deref(),
@@ -221,17 +231,28 @@ pub(super) struct LeanProbeOutcome {
     pub(super) diagnostics: Vec<StructuredDiagnostic>,
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(super) fn run_lean_import_and_symbol_probe(
-    lean_bin: Option<&Path>,
-    bwrap_bin: Option<&Path>,
-    env_map: &BTreeMap<String, String>,
-    runtime_root: Option<&Path>,
-    runtime_lib_rel: Option<&str>,
-    required_modules: &[String],
-    required_symbols: &[String],
-    extra_prelude: Option<&str>,
-) -> LeanProbeOutcome {
+pub(super) struct LeanProbeRequest<'a> {
+    pub(super) lean_bin: Option<&'a Path>,
+    pub(super) bwrap_bin: Option<&'a Path>,
+    pub(super) env_map: &'a BTreeMap<String, String>,
+    pub(super) runtime_root: Option<&'a Path>,
+    pub(super) runtime_lib_rel: Option<&'a str>,
+    pub(super) required_modules: &'a [String],
+    pub(super) required_symbols: &'a [String],
+    pub(super) extra_prelude: Option<&'a str>,
+}
+
+pub(super) fn run_lean_import_and_symbol_probe(req: &LeanProbeRequest<'_>) -> LeanProbeOutcome {
+    let &LeanProbeRequest {
+        lean_bin,
+        bwrap_bin,
+        env_map,
+        runtime_root,
+        runtime_lib_rel,
+        required_modules,
+        required_symbols,
+        extra_prelude,
+    } = req;
     let probed_modules: BTreeMap<String, bool> = required_modules
         .iter()
         .map(|m| (m.clone(), false))

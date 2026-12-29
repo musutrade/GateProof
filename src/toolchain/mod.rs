@@ -96,19 +96,19 @@ pub fn discover_toolchain(args: &ToolchainArgs) -> ResolvedToolchain {
     let charon = discover_hax_cached_tool(cache_home.as_deref(), "aeneas", "charon")
         .or_else(|| discover_hax_cached_tool(cache_home.as_deref(), "charon", "charon"))
         .or_else(|| resolve_binary(None, "charon", &search_dirs));
-    let (cargo_env, conflicts) = build_isolated_cargo_base_env(
+    let (cargo_env, conflicts) = build_isolated_cargo_base_env(&IsolatedCargoEnvInput {
         args,
-        &search_dirs,
-        rustup_home.as_deref(),
-        rustup_tc.as_deref(),
-        tc_bin_dir.as_deref(),
-        cargo.as_deref(),
-        rustc.as_deref(),
-        cargo_hax.as_deref(),
-        charon.as_deref(),
-        aeneas.as_deref(),
-        cache_home.as_deref(),
-    );
+        search_dirs: &search_dirs,
+        rustup_home: rustup_home.as_deref(),
+        rustup_tc: rustup_tc.as_deref(),
+        tc_bin_dir: tc_bin_dir.as_deref(),
+        cargo: cargo.as_deref(),
+        rustc: rustc.as_deref(),
+        cargo_hax: cargo_hax.as_deref(),
+        charon: charon.as_deref(),
+        aeneas: aeneas.as_deref(),
+        cache_home: cache_home.as_deref(),
+    });
 
     ResolvedToolchain {
         tools_dir: args.tools_dir.clone(),
@@ -148,20 +148,36 @@ fn resolve_unified_rust_tool(
     resolve_binary(None, name, search_dirs)
 }
 
-#[allow(clippy::too_many_arguments)]
+struct IsolatedCargoEnvInput<'a> {
+    args: &'a ToolchainArgs,
+    search_dirs: &'a [PathBuf],
+    rustup_home: Option<&'a Path>,
+    rustup_tc: Option<&'a str>,
+    tc_bin_dir: Option<&'a Path>,
+    cargo: Option<&'a Path>,
+    rustc: Option<&'a Path>,
+    cargo_hax: Option<&'a Path>,
+    charon: Option<&'a Path>,
+    aeneas: Option<&'a Path>,
+    cache_home: Option<&'a Path>,
+}
+
 fn build_isolated_cargo_base_env(
-    args: &ToolchainArgs,
-    search_dirs: &[PathBuf],
-    rustup_home: Option<&Path>,
-    rustup_tc: Option<&str>,
-    tc_bin_dir: Option<&Path>,
-    cargo: Option<&Path>,
-    rustc: Option<&Path>,
-    cargo_hax: Option<&Path>,
-    charon: Option<&Path>,
-    aeneas: Option<&Path>,
-    cache_home: Option<&Path>,
+    input: &IsolatedCargoEnvInput<'_>,
 ) -> (BTreeMap<String, String>, Vec<(String, String)>) {
+    let &IsolatedCargoEnvInput {
+        args,
+        search_dirs,
+        rustup_home,
+        rustup_tc,
+        tc_bin_dir,
+        cargo,
+        rustc,
+        cargo_hax,
+        charon,
+        aeneas,
+        cache_home,
+    } = input;
     let mut map = BTreeMap::new();
     let real_rustup = resolve_real_rustup(search_dirs);
     let min_dirs = collect_minimal_cargo_path_dirs(

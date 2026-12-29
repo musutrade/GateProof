@@ -114,39 +114,33 @@ pub(super) fn collect_rs_files_rec(root: &Path, cur: &Path, out: &mut BTreeMap<S
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+pub struct LeanSourceBundle<'a> {
+    pub prelude_text: &'a str,
+    pub helper_texts: &'a [String],
+    pub spec_texts: &'a [String],
+}
+
 pub fn run_extraction_and_lean(
     isolated: &IsolatedCrate,
     cfg: &ResolvedVerifyConfig,
     toolchain: &ResolvedToolchain,
     runtime_inspection: &RuntimeBundleInspection,
-    prelude_text: &str,
-    helper_texts: &[String],
-    spec_texts: &[String],
+    sources: &LeanSourceBundle<'_>,
 ) -> Result<ExtractionResult> {
-    run_extraction_and_lean_with_cache(
-        isolated,
-        cfg,
-        toolchain,
-        runtime_inspection,
-        prelude_text,
-        helper_texts,
-        spec_texts,
-        None,
-    )
+    run_extraction_and_lean_with_cache(isolated, cfg, toolchain, runtime_inspection, sources, None)
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn run_extraction_and_lean_with_cache(
     isolated: &IsolatedCrate,
     cfg: &ResolvedVerifyConfig,
     toolchain: &ResolvedToolchain,
     runtime_inspection: &RuntimeBundleInspection,
-    prelude_text: &str,
-    helper_texts: &[String],
-    spec_texts: &[String],
+    sources: &LeanSourceBundle<'_>,
     cache_ctx: Option<ExtractCacheContext<'_>>,
 ) -> Result<ExtractionResult> {
+    let prelude_text = sources.prelude_text;
+    let helper_texts = sources.helper_texts;
+    let spec_texts = sources.spec_texts;
     let lean = toolchain
         .lean
         .as_deref()

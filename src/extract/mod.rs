@@ -173,38 +173,23 @@ pub fn run_hax_extraction_with_cache(
             }
         };
 
-    let mut dep_bodies: Vec<String> = Vec::new();
-    let mut dep_external_imports: Vec<String> = Vec::new();
-    let mut cross_crate_fqns: BTreeMap<String, String> = BTreeMap::new();
+    let mut ws_state = WorkspaceAssemblyState::default();
+    let shared = ExtractAssemblyMeta {
+        extract_output,
+        crate_ns,
+        rust_sources_sha256,
+        cache_report,
+    };
 
     for dep in &isolated.extract_deps {
-        if let Some(early) = assemble_workspace_dep(
-            dep,
-            &isolated.validated_cfgs,
-            cfg,
-            &extract_output,
-            &crate_ns,
-            &rust_sources_sha256,
-            &cache_report,
-            &mut dep_bodies,
-            &mut dep_external_imports,
-            &mut cross_crate_fqns,
-        ) {
+        if let Some(early) =
+            assemble_workspace_dep(dep, &isolated.validated_cfgs, cfg, &shared, &mut ws_state)
+        {
             return Ok(early);
         }
     }
 
-    assemble_target_and_deps(
-        isolated,
-        cfg,
-        extract_output,
-        crate_ns,
-        rust_sources_sha256,
-        dep_bodies,
-        dep_external_imports,
-        &mut cross_crate_fqns,
-        cache_report,
-    )
+    assemble_target_and_deps(isolated, cfg, shared, ws_state)
 }
 
 enum RawExtractionOutcome {
@@ -392,19 +377,34 @@ fn build_hax_run_env(
     )
 }
 
-#[allow(clippy::too_many_arguments)]
+#[derive(Default)]
+struct WorkspaceAssemblyState {
+    dep_bodies: Vec<String>,
+    external_imports: Vec<String>,
+    cross_crate_fqns: BTreeMap<String, String>,
+}
+
+struct ExtractAssemblyMeta {
+    extract_output: CommandOutput,
+    crate_ns: String,
+    rust_sources_sha256: BTreeMap<String, String>,
+    cache_report: CacheLayerReport,
+}
+
 fn assemble_workspace_dep(
     dep: &WorkspacePackageCopy,
     validated_cfgs: &[String],
     cfg: &ResolvedVerifyConfig,
-    extract_output: &CommandOutput,
-    target_crate_ns: &str,
-    rust_sources_sha256: &BTreeMap<String, String>,
-    cache_report: &CacheLayerReport,
-    dep_bodies: &mut Vec<String>,
-    dep_external_imports: &mut Vec<String>,
-    cross_crate_fqns: &mut BTreeMap<String, String>,
+    meta: &ExtractAssemblyMeta,
+    state: &mut WorkspaceAssemblyState,
 ) -> Option<HaxExtractOnly> {
+    let extract_output = &meta.extract_output;
+    let target_crate_ns = meta.crate_ns.as_str();
+    let rust_sources_sha256 = &meta.rust_sources_sha256;
+    let cache_report = &meta.cache_report;
+    let dep_bodies = &mut state.dep_bodies;
+    let dep_external_imports = &mut state.external_imports;
+    let cross_crate_fqns = &mut state.cross_crate_fqns;
     let dep_cfg_filter = ActiveCfgFilter::from_resolved(&dep.resolved_features, validated_cfgs);
     match read_and_clean_crate_extraction(
         &dep.isolated_dir,
@@ -476,18 +476,21 @@ fn assemble_workspace_dep(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn assemble_target_and_deps(
     isolated: &IsolatedWorkspace,
     cfg: &ResolvedVerifyConfig,
-    extract_output: CommandOutput,
-    crate_ns: String,
-    rust_sources_sha256: BTreeMap<String, String>,
-    mut dep_bodies: Vec<String>,
-    mut external_imports: Vec<String>,
-    cross_crate_fqns: &mut BTreeMap<String, String>,
-    cache_report: CacheLayerReport,
+    meta: ExtractAssemblyMeta,
+    mut state: WorkspaceAssemblyState,
 ) -> Result<HaxExtractOnly> {
+    let ExtractAssemblyMeta {
+        extract_output,
+        crate_ns,
+        rust_sources_sha256,
+        cache_report,
+    } = meta;
+    let mut dep_bodies = state.dep_bodies;
+    let mut external_imports = state.external_imports;
+    let cross_crate_fqns = &mut state.cross_crate_fqns;
     let target_cfg_filter = ActiveCfgFilter::from_resolved(
         &isolated.target_resolved_features,
         &isolated.validated_cfgs,

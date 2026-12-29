@@ -284,11 +284,13 @@ pub(super) fn inspect_legacy_lake_bundle(
 
     verify_legacy_pins(
         cfg,
-        manifest_sha.as_deref(),
-        bundle_sha.as_deref(),
-        lean_toolchain.as_deref(),
-        &declared_packages,
-        root,
+        &LegacyBundlePins {
+            actual_manifest_sha: manifest_sha.as_deref(),
+            actual_bundle_sha: bundle_sha.as_deref(),
+            actual_lean_toolchain: lean_toolchain.as_deref(),
+            declared_packages: &declared_packages,
+            bundle_root: root,
+        },
         &mut errors,
         &mut diagnostics,
     );
@@ -301,16 +303,16 @@ pub(super) fn inspect_legacy_lake_bundle(
         None
     };
 
-    let probe = run_lean_import_and_symbol_probe(
+    let probe = run_lean_import_and_symbol_probe(&LeanProbeRequest {
         lean_bin,
         bwrap_bin,
         env_map,
-        Some(root),
-        legacy_lib_rel,
-        &effective_modules,
-        &cfg.required_symbols,
-        None,
-    );
+        runtime_root: Some(root),
+        runtime_lib_rel: legacy_lib_rel,
+        required_modules: &effective_modules,
+        required_symbols: &cfg.required_symbols,
+        extra_prelude: None,
+    });
     merge_probe_into_errors(&probe, &mut errors, &mut diagnostics);
 
     let report = RuntimeProbeReport {

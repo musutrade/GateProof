@@ -12,20 +12,20 @@ pub(super) fn run_lightweight(
     if !injection_diags.is_empty() {
         let errors: Vec<String> = injection_diags.iter().map(|d| d.message.clone()).collect();
         let diag_text = errors.join("\n");
-        return Ok(build_early_failure(
-            ctx.cfg,
-            ctx.cfg.package.as_deref().unwrap_or("unknown"),
-            ctx.inputs,
-            ctx.cache_report,
-            ctx.doctor,
-            ctx.runtime_inspection.report,
-            ctx.baseline_audit,
-            required_theorems.len(),
+        return Ok(build_early_failure(EarlyFailureInput {
+            cfg: ctx.cfg,
+            crate_name: ctx.cfg.package.as_deref().unwrap_or("unknown"),
+            inputs: ctx.inputs,
+            cache: ctx.cache_report,
+            doctor: ctx.doctor,
+            runtime: ctx.runtime_inspection.report,
+            baseline_audit: ctx.baseline_audit,
+            required_count: required_theorems.len(),
             errors,
-            injection_diags,
-            diag_text,
-            ctx.started,
-        ));
+            structured: injection_diags,
+            diagnostics: diag_text,
+            started: ctx.started,
+        }));
     }
     let isolated = match prepare_isolated_crate_for_config(ctx.cfg, ctx.toolchain) {
         Ok(iso) => iso,
@@ -57,14 +57,17 @@ pub(super) fn run_lightweight(
         }),
         _ => None,
     };
+    let sources = crate::extract::LeanSourceBundle {
+        prelude_text,
+        helper_texts,
+        spec_texts,
+    };
     let result = run_extraction_and_lean_with_cache(
         &isolated,
         ctx.cfg,
         ctx.toolchain,
         &ctx.runtime_inspection,
-        prelude_text,
-        helper_texts,
-        spec_texts,
+        &sources,
         extract_cache_ctx,
     )?;
     ctx.cache_report.extract = result.cache_report.clone();
@@ -145,30 +148,30 @@ pub(super) fn build_lightweight_report(
         let msg = format_extract_failure(&result.extract_output);
         stages.extract = StageOutcome::failed(extract_code, 1, 0, 1, Some(msg.clone()));
         let diags = classify_extract_diagnostics(&result.extract_output, Some(crate_dir));
-        return build_report_from_parts(
-            ctx.cfg,
-            crate_name.to_string(),
-            false,
-            ctx.inputs,
-            ctx.cache_report,
+        return build_report_from_parts(ReportParts {
+            cfg: ctx.cfg,
+            crate_name: crate_name.to_string(),
+            passed: false,
+            inputs: ctx.inputs,
+            cache: ctx.cache_report,
             stages,
-            Vec::new(),
-            Vec::new(),
-            vec![msg],
-            diags,
-            extract_code,
-            None,
-            tail_chars(&result.extract_output.combined(), DIAGNOSTICS_TAIL_BYTES),
-            ctx.doctor,
-            ctx.runtime_inspection.report,
-            ctx.baseline_audit,
-            None,
-            None,
-            result.native_clamp_audit,
-            Vec::new(),
-            required_theorems.len(),
-            ctx.started,
-        );
+            theorems: Vec::new(),
+            counterexamples: Vec::new(),
+            errors: vec![msg],
+            structured_diagnostics: diags,
+            extract_exit_code: extract_code,
+            lean_exit_code: None,
+            diagnostics: tail_chars(&result.extract_output.combined(), DIAGNOSTICS_TAIL_BYTES),
+            doctor: ctx.doctor,
+            runtime: ctx.runtime_inspection.report,
+            baseline_audit: ctx.baseline_audit,
+            comparator: None,
+            coverage: None,
+            native_clamp_audit: result.native_clamp_audit,
+            pending_obligations: Vec::new(),
+            required_theorems: required_theorems.len(),
+            started: ctx.started,
+        });
     }
 
     stages.extract = StageOutcome::passed(extract_code, 1, None);
@@ -183,30 +186,30 @@ pub(super) fn build_lightweight_report(
         } else {
             result.external_def_diagnostics
         };
-        return build_report_from_parts(
-            ctx.cfg,
-            crate_name.to_string(),
-            false,
-            ctx.inputs,
-            ctx.cache_report,
+        return build_report_from_parts(ReportParts {
+            cfg: ctx.cfg,
+            crate_name: crate_name.to_string(),
+            passed: false,
+            inputs: ctx.inputs,
+            cache: ctx.cache_report,
             stages,
-            Vec::new(),
-            Vec::new(),
-            vec![err],
-            diags,
-            extract_code,
-            None,
-            tail_chars(&result.extract_output.combined(), DIAGNOSTICS_TAIL_BYTES),
-            ctx.doctor,
-            ctx.runtime_inspection.report,
-            ctx.baseline_audit,
-            None,
-            None,
-            result.native_clamp_audit,
-            Vec::new(),
-            required_theorems.len(),
-            ctx.started,
-        );
+            theorems: Vec::new(),
+            counterexamples: Vec::new(),
+            errors: vec![err],
+            structured_diagnostics: diags,
+            extract_exit_code: extract_code,
+            lean_exit_code: None,
+            diagnostics: tail_chars(&result.extract_output.combined(), DIAGNOSTICS_TAIL_BYTES),
+            doctor: ctx.doctor,
+            runtime: ctx.runtime_inspection.report,
+            baseline_audit: ctx.baseline_audit,
+            comparator: None,
+            coverage: None,
+            native_clamp_audit: result.native_clamp_audit,
+            pending_obligations: Vec::new(),
+            required_theorems: required_theorems.len(),
+            started: ctx.started,
+        });
     }
 
     stages.assemble = StageOutcome::passed(None, 1, None);
@@ -230,30 +233,30 @@ pub(super) fn finalize_lightweight_lean(
 ) -> VerifyReport {
     let Some(lean_out) = result.lean_output else {
         stages.lean = StageOutcome::not_run();
-        return build_report_from_parts(
-            ctx.cfg,
-            crate_name.to_string(),
-            false,
-            ctx.inputs,
-            ctx.cache_report,
+        return build_report_from_parts(ReportParts {
+            cfg: ctx.cfg,
+            crate_name: crate_name.to_string(),
+            passed: false,
+            inputs: ctx.inputs,
+            cache: ctx.cache_report,
             stages,
-            Vec::new(),
-            Vec::new(),
-            vec!["lean process did not run".to_string()],
-            Vec::new(),
-            extract_code,
-            None,
-            String::new(),
-            ctx.doctor,
-            ctx.runtime_inspection.report,
-            ctx.baseline_audit,
-            None,
-            None,
-            result.native_clamp_audit,
-            Vec::new(),
-            required_theorems.len(),
-            ctx.started,
-        );
+            theorems: Vec::new(),
+            counterexamples: Vec::new(),
+            errors: vec!["lean process did not run".to_string()],
+            structured_diagnostics: Vec::new(),
+            extract_exit_code: extract_code,
+            lean_exit_code: None,
+            diagnostics: String::new(),
+            doctor: ctx.doctor,
+            runtime: ctx.runtime_inspection.report,
+            baseline_audit: ctx.baseline_audit,
+            comparator: None,
+            coverage: None,
+            native_clamp_audit: result.native_clamp_audit,
+            pending_obligations: Vec::new(),
+            required_theorems: required_theorems.len(),
+            started: ctx.started,
+        });
     };
 
     let combined = lean_out.combined();
@@ -315,30 +318,30 @@ pub(super) fn finalize_lightweight_lean(
         ));
     }
 
-    build_report_from_parts(
-        ctx.cfg,
-        crate_name.to_string(),
+    build_report_from_parts(ReportParts {
+        cfg: ctx.cfg,
+        crate_name: crate_name.to_string(),
         passed,
-        ctx.inputs,
-        ctx.cache_report,
+        inputs: ctx.inputs,
+        cache: ctx.cache_report,
         stages,
-        audit.theorems,
+        theorems: audit.theorems,
         counterexamples,
-        audit.errors,
-        structured,
-        extract_code,
-        Some(lean_out.exit_code),
-        tail_chars(&combined, DIAGNOSTICS_TAIL_BYTES),
-        ctx.doctor,
-        ctx.runtime_inspection.report,
-        ctx.baseline_audit,
-        None,
-        None,
-        result.native_clamp_audit,
-        Vec::new(),
-        required_theorems.len(),
-        ctx.started,
-    )
+        errors: audit.errors,
+        structured_diagnostics: structured,
+        extract_exit_code: extract_code,
+        lean_exit_code: Some(lean_out.exit_code),
+        diagnostics: tail_chars(&combined, DIAGNOSTICS_TAIL_BYTES),
+        doctor: ctx.doctor,
+        runtime: ctx.runtime_inspection.report,
+        baseline_audit: ctx.baseline_audit,
+        comparator: None,
+        coverage: None,
+        native_clamp_audit: result.native_clamp_audit,
+        pending_obligations: Vec::new(),
+        required_theorems: required_theorems.len(),
+        started: ctx.started,
+    })
 }
 
 pub(super) fn load_prelude(cfg: &ResolvedVerifyConfig) -> Result<(String, String, String)> {
@@ -438,30 +441,30 @@ pub(super) fn build_workspace_prep_failure_report(
         exit_code: ws_err.exit_code,
         symbol: None,
     };
-    build_report_from_parts(
-        ctx.cfg,
-        ctx.cfg.package.as_deref().unwrap_or("unknown").to_string(),
-        false,
-        ctx.inputs,
-        ctx.cache_report,
+    build_report_from_parts(ReportParts {
+        cfg: ctx.cfg,
+        crate_name: ctx.cfg.package.as_deref().unwrap_or("unknown").to_string(),
+        passed: false,
+        inputs: ctx.inputs,
+        cache: ctx.cache_report,
         stages,
-        Vec::new(),
-        Vec::new(),
-        vec![ws_err.message],
-        vec![diag],
-        ws_err.exit_code,
-        None,
-        tail_chars(&ws_err.raw_diagnostics, DIAGNOSTICS_TAIL_BYTES),
-        ctx.doctor,
-        ctx.runtime_inspection.report,
-        ctx.baseline_audit,
-        None,
-        None,
-        None,
-        Vec::new(),
-        required_count,
-        ctx.started,
-    )
+        theorems: Vec::new(),
+        counterexamples: Vec::new(),
+        errors: vec![ws_err.message],
+        structured_diagnostics: vec![diag],
+        extract_exit_code: ws_err.exit_code,
+        lean_exit_code: None,
+        diagnostics: tail_chars(&ws_err.raw_diagnostics, DIAGNOSTICS_TAIL_BYTES),
+        doctor: ctx.doctor,
+        runtime: ctx.runtime_inspection.report,
+        baseline_audit: ctx.baseline_audit,
+        comparator: None,
+        coverage: None,
+        native_clamp_audit: None,
+        pending_obligations: Vec::new(),
+        required_theorems: required_count,
+        started: ctx.started,
+    })
 }
 
 pub(super) fn collect_protected_runtime_roots(

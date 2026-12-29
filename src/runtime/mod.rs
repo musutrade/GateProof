@@ -409,33 +409,41 @@ fn resolve_relative(base: &Path, path: &Path) -> PathBuf {
     }
 }
 
+pub struct RuntimeProbeContext<'a> {
+    pub lean_bin: Option<&'a Path>,
+    pub bwrap_bin: Option<&'a Path>,
+    pub env_map: &'a BTreeMap<String, String>,
+    pub tools_dir: Option<&'a Path>,
+    pub host_versions: &'a HostToolVersions<'a>,
+    pub mode: VerificationMode,
+    pub probed_tools: &'a [ToolStatus],
+}
+
 /// Inspect and actively probe the requested runtime profile strictly offline.
 /// Supports the frozen `gateprobes-lean-runtime/v1` bundle layout (`runtime-manifest.json` +
 /// `files.sha256` + `lib/lean` + `manifests`) as well as diagnosing legacy incomplete Aeneas
 /// backend directories fail-closed. Never falls back from `aeneas_core` to `minimal_prelude`.
-#[allow(clippy::too_many_arguments)]
 pub fn inspect_and_probe_runtime(
     cfg: &ResolvedRuntimeConfig,
-    lean_bin: Option<&Path>,
-    bwrap_bin: Option<&Path>,
-    env_map: &BTreeMap<String, String>,
-    tools_dir: Option<&Path>,
-    host_versions: &HostToolVersions<'_>,
-    mode: VerificationMode,
-    probed_tools: &[ToolStatus],
+    ctx: &RuntimeProbeContext<'_>,
 ) -> RuntimeBundleInspection {
     let mut insp = match cfg.profile {
-        RuntimeProfile::MinimalPrelude => inspect_minimal_prelude(cfg, lean_bin, env_map),
-        RuntimeProfile::AeneasCore => {
-            inspect_aeneas_core(cfg, lean_bin, bwrap_bin, env_map, tools_dir, host_versions)
-        }
+        RuntimeProfile::MinimalPrelude => inspect_minimal_prelude(cfg, ctx.lean_bin, ctx.env_map),
+        RuntimeProfile::AeneasCore => inspect_aeneas_core(
+            cfg,
+            ctx.lean_bin,
+            ctx.bwrap_bin,
+            ctx.env_map,
+            ctx.tools_dir,
+            ctx.host_versions,
+        ),
     };
     insp.report.tool_lock_sha256 = cfg.tool_lock_sha256.clone();
     if let Some(lock_path) = &cfg.tool_lock_path {
         verify_tool_lock_against_tools(
             lock_path,
-            probed_tools,
-            mode,
+            ctx.probed_tools,
+            ctx.mode,
             cfg.profile,
             &mut insp.report.errors,
             &mut insp.report.diagnostics,

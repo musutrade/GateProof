@@ -336,15 +336,15 @@ pub fn prepare_isolated_workspace(
     let target_dir = temp.path().join("target");
     let ws_dest = temp.path().join("ws");
 
-    let meta_json = run_offline_metadata(
-        &located,
-        &static_res.reachable_dirs,
+    let meta_json = run_offline_metadata(&OfflineMetadataRequest {
+        located: &located,
+        static_crates: &static_res.reachable_dirs,
         opts,
         cargo_bin,
         base_env,
-        temp.path(),
-        &target_dir,
-    )?;
+        temp_root: temp.path(),
+        target_dir: &target_dir,
+    })?;
 
     let (all_pkgs, extract_dep_ids, target_id) =
         resolve_metadata_closure(&located, &meta_json, &static_res.parsed_manifests, opts)?;
@@ -358,7 +358,7 @@ pub fn prepare_isolated_workspace(
     let pkg_copies = build_package_copies(&all_pkgs, &extract_dep_ids, &target_id, &ws_dest)?;
     apply_isolated_feature_activation(&located, &all_pkgs, &ws_dest, opts)?;
 
-    finalize_isolated_workspace(
+    finalize_isolated_workspace(FinalizeWorkspaceInput {
         temp,
         temp_parent_dir,
         ws_dest,
@@ -368,7 +368,7 @@ pub fn prepare_isolated_workspace(
         extract_dep_ids,
         rust_sources_sha256,
         validated_cfgs,
-    )
+    })
 }
 
 /// Canonicalize the stable temporary parent directory BEFORE creating the per-run random
@@ -400,8 +400,7 @@ pub(crate) fn create_isolated_temp_dir_in(
     Ok((temp, canonical_parent))
 }
 
-#[allow(clippy::too_many_arguments)]
-fn finalize_isolated_workspace(
+struct FinalizeWorkspaceInput {
     temp: TempDir,
     temp_parent_dir: PathBuf,
     ws_dest: PathBuf,
@@ -411,7 +410,22 @@ fn finalize_isolated_workspace(
     extract_dep_ids: Vec<String>,
     rust_sources_sha256: BTreeMap<String, String>,
     validated_cfgs: Vec<String>,
+}
+
+fn finalize_isolated_workspace(
+    input: FinalizeWorkspaceInput,
 ) -> Result<IsolatedWorkspace, WorkspacePrepError> {
+    let FinalizeWorkspaceInput {
+        temp,
+        temp_parent_dir,
+        ws_dest,
+        target_dir,
+        located,
+        pkg_copies,
+        extract_dep_ids,
+        rust_sources_sha256,
+        validated_cfgs,
+    } = input;
     let target_pkg = pkg_copies
         .iter()
         .find(|p| p.is_target)

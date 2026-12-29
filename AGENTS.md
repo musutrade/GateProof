@@ -21,7 +21,7 @@
 
 - **Fail-closed formal verification**: Never count `not_run`/`not_applicable` as passed, never weaken mode/axioms/baselines, and never reuse cached verdicts (`cache.verdicts_cached = false`).
 - **Keep production files small**: Every production `src/**/*.rs` file must stay **<= 850 lines** (enforced by `python3 scripts/check_module_hygiene.py`). Put unit tests in sibling `tests.rs` files rather than appending hundreds of test lines to production files.
-- **No new `too_many_arguments` suppressions**: Do not add new `#[allow(clippy::too_many_arguments)]`; use explicit context/request structs instead (ceiling enforced by `scripts/check_module_hygiene.py`).
+- **Zero `too_many_arguments` suppressions**: `#[allow(clippy::too_many_arguments)]` is forbidden (`0` allowed, enforced by `scripts/check_module_hygiene.py`); use explicit context/request structs instead.
 - **Cognitive complexity**: Keep `clippy.toml` (`cognitive-complexity-threshold = 10`) clean under `cargo clippy --locked --all-targets -- -D warnings`.
 - **Upcoming CRAP Gate (`GateProof#1`)**: Once `musutrade/GateProbes#111` (`rust-treesitter-line-crap/v1`) lands, wire `harness-gate` + CRAP (`<= 30`) & coverage (`>= 80%`) ratchet before starting `#104`.
 

@@ -651,17 +651,17 @@ Your solution is okay!\n";
         stderr: "error: Solution.lean:3:0: tactic failed".to_string(),
         timed_out: false,
     };
-    let fail_out = evaluate_comparator_output_with_build(
-        diag_build_fail,
-        None,
-        "error: Solution.lean:3:0: tactic failed",
-        challenge_out,
-        false,
-        &contract,
-        VerificationMode::Critical,
-        RuntimeProfile::MinimalPrelude,
-        "0".repeat(64),
-    );
+    let fail_out = evaluate_comparator_output_with_build(ComparatorEvalInput {
+        diagnostic_output: diag_build_fail,
+        cmp_out: None,
+        fresh_lean_output: "error: Solution.lean:3:0: tactic failed",
+        challenge_output: challenge_out,
+        lean_build_passed: false,
+        contract: &contract,
+        mode: VerificationMode::Critical,
+        runtime_profile: RuntimeProfile::MinimalPrelude,
+        model_lean_sha256: "0".repeat(64),
+    });
     assert!(!fail_out.report.lean_build_passed);
     assert!(!fail_out.report.lean_kernel_ran);
     assert!(!fail_out.report.lean_kernel_accepted);
@@ -693,17 +693,17 @@ Your solution is okay!\n";
         },
         real_cmp_reject.clone(),
     );
-    let rej_out = evaluate_comparator_output_with_build(
-        merged_diag,
-        Some(&real_cmp_reject),
-        "",
-        challenge_out,
-        true,
-        &contract,
-        VerificationMode::Critical,
-        RuntimeProfile::MinimalPrelude,
-        "0".repeat(64),
-    );
+    let rej_out = evaluate_comparator_output_with_build(ComparatorEvalInput {
+        diagnostic_output: merged_diag,
+        cmp_out: Some(&real_cmp_reject),
+        fresh_lean_output: "",
+        challenge_output: challenge_out,
+        lean_build_passed: true,
+        contract: &contract,
+        mode: VerificationMode::Critical,
+        runtime_profile: RuntimeProfile::MinimalPrelude,
+        model_lean_sha256: "0".repeat(64),
+    });
     assert!(rej_out.report.lean_build_passed);
     assert!(rej_out.report.lean_kernel_ran);
     assert!(!rej_out.report.lean_kernel_accepted);

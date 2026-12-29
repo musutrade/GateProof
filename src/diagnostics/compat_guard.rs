@@ -283,12 +283,14 @@ pub(super) fn scan_compat_segment(
     }
     let active_ns = active_namespace_segments(&state.scope_stack, &state.weak_ns);
     process_compat_alias_segment(
-        file_label,
-        line_num,
-        stage,
-        cmd_segment,
-        is_indented,
-        &active_ns,
+        &CompatSegmentCtx {
+            file_label,
+            line_num,
+            stage,
+            trimmed: cmd_segment,
+            is_indented,
+            active_ns: &active_ns,
+        },
         state,
         diags,
     );
@@ -384,17 +386,28 @@ pub(super) const DECL_MODIFIERS: &[&str] = &[
     "scoped",
 ];
 
-#[allow(clippy::too_many_arguments)]
+pub(super) struct CompatSegmentCtx<'a> {
+    pub(super) file_label: &'a str,
+    pub(super) line_num: usize,
+    pub(super) stage: DiagnosticStage,
+    pub(super) trimmed: &'a str,
+    pub(super) is_indented: bool,
+    pub(super) active_ns: &'a [String],
+}
+
 pub(super) fn process_compat_alias_segment(
-    file_label: &str,
-    line_num: usize,
-    stage: DiagnosticStage,
-    trimmed: &str,
-    is_indented: bool,
-    active_ns: &[String],
+    ctx: &CompatSegmentCtx<'_>,
     state: &mut CompatScanState,
     diags: &mut Vec<StructuredDiagnostic>,
 ) {
+    let &CompatSegmentCtx {
+        file_label,
+        line_num,
+        stage,
+        trimmed,
+        is_indented,
+        active_ns,
+    } = ctx;
     let rest = strip_decl_modifiers_loop(trimmed);
     if rest.is_empty() {
         return;

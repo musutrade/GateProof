@@ -16,7 +16,7 @@ ROOT = Path(__file__).resolve().parent.parent
 SRC_DIR = ROOT / "src"
 
 DEFAULT_MAX_PROD_LINES = 850
-DEFAULT_MAX_TOO_MANY_ARGS = 39
+DEFAULT_MAX_TOO_MANY_ARGS = 0
 TOO_MANY_ARGS_RE = re.compile(r"#\[allow\([^]]*clippy::too_many_arguments[^]]*\)\]")
 
 

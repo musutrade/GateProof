@@ -127,30 +127,30 @@ pub(super) fn build_extract_cache_failure_report(
         RootCauseCategory::CacheIntegrityError,
         msg.clone(),
     );
-    build_report_from_parts(
-        ctx.cfg,
-        crate_name.to_string(),
-        false,
-        ctx.inputs,
-        ctx.cache_report,
+    build_report_from_parts(ReportParts {
+        cfg: ctx.cfg,
+        crate_name: crate_name.to_string(),
+        passed: false,
+        inputs: ctx.inputs,
+        cache: ctx.cache_report,
         stages,
-        Vec::new(),
-        Vec::new(),
-        vec![msg.clone()],
-        vec![diag],
-        Some(1),
-        None,
-        msg,
-        ctx.doctor,
-        ctx.runtime_inspection.report,
-        ctx.baseline_audit,
-        None,
-        None,
-        None,
-        Vec::new(),
-        required_count,
-        ctx.started,
-    )
+        theorems: Vec::new(),
+        counterexamples: Vec::new(),
+        errors: vec![msg.clone()],
+        structured_diagnostics: vec![diag],
+        extract_exit_code: Some(1),
+        lean_exit_code: None,
+        diagnostics: msg,
+        doctor: ctx.doctor,
+        runtime: ctx.runtime_inspection.report,
+        baseline_audit: ctx.baseline_audit,
+        comparator: None,
+        coverage: None,
+        native_clamp_audit: None,
+        pending_obligations: Vec::new(),
+        required_theorems: required_count,
+        started: ctx.started,
+    })
 }
 
 pub(super) fn attach_rust_sources_digest(inputs: &mut InputDigests, map: BTreeMap<String, String>) {
@@ -254,20 +254,20 @@ pub(super) fn build_baseline_failure_report(
         })
         .collect();
     let diag = errors.join("\n");
-    build_early_failure(
+    build_early_failure(EarlyFailureInput {
         cfg,
-        cfg.package.as_deref().unwrap_or("unknown"),
+        crate_name: cfg.package.as_deref().unwrap_or("unknown"),
         inputs,
         cache,
         doctor,
         runtime,
-        Some(audit),
-        cfg.required_theorems.len(),
+        baseline_audit: Some(audit),
+        required_count: cfg.required_theorems.len(),
         errors,
         structured,
-        diag,
+        diagnostics: diag,
         started,
-    )
+    })
 }
 
 pub(super) fn failed_preflight_report(
@@ -307,37 +307,52 @@ pub(super) fn failed_preflight_report(
     let diag = runtime.import_probe_diagnostic.clone().unwrap_or_else(|| {
         "preflight tool/runtime check failed; run `gateprobes-rust-lean doctor`".to_string()
     });
-    build_early_failure(
+    build_early_failure(EarlyFailureInput {
         cfg,
-        cfg.package.as_deref().unwrap_or("unknown"),
+        crate_name: cfg.package.as_deref().unwrap_or("unknown"),
         inputs,
         cache,
         doctor,
         runtime,
         baseline_audit,
-        cfg.required_theorems.len(),
+        required_count: cfg.required_theorems.len(),
         errors,
         structured,
-        diag,
+        diagnostics: diag,
         started,
-    )
+    })
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(super) fn build_early_failure(
-    cfg: &ResolvedVerifyConfig,
-    crate_name: &str,
-    inputs: InputDigests,
-    cache: CacheReport,
-    doctor: DoctorReport,
-    runtime: RuntimeProbeReport,
-    baseline_audit: Option<BaselineAudit>,
-    required_count: usize,
-    errors: Vec<String>,
-    structured: Vec<StructuredDiagnostic>,
-    diagnostics: String,
-    started: Instant,
-) -> VerifyReport {
+pub(super) struct EarlyFailureInput<'a> {
+    pub(super) cfg: &'a ResolvedVerifyConfig,
+    pub(super) crate_name: &'a str,
+    pub(super) inputs: InputDigests,
+    pub(super) cache: CacheReport,
+    pub(super) doctor: DoctorReport,
+    pub(super) runtime: RuntimeProbeReport,
+    pub(super) baseline_audit: Option<BaselineAudit>,
+    pub(super) required_count: usize,
+    pub(super) errors: Vec<String>,
+    pub(super) structured: Vec<StructuredDiagnostic>,
+    pub(super) diagnostics: String,
+    pub(super) started: Instant,
+}
+
+pub(super) fn build_early_failure(input: EarlyFailureInput<'_>) -> VerifyReport {
+    let EarlyFailureInput {
+        cfg,
+        crate_name,
+        inputs,
+        cache,
+        doctor,
+        runtime,
+        baseline_audit,
+        required_count,
+        errors,
+        structured,
+        diagnostics,
+        started,
+    } = input;
     let needs_lean_kernel = cfg.mode.is_strict_or_higher();
     let needs_nanoda = cfg.mode == VerificationMode::Critical;
     let needs_cov = cfg
@@ -346,57 +361,82 @@ pub(super) fn build_early_failure(
         .map(|c| c.coverage.enabled)
         .unwrap_or(false);
     let stages = StageBreakdown::not_run_all(needs_lean_kernel, needs_nanoda, needs_cov);
-    build_report_from_parts(
+    build_report_from_parts(ReportParts {
         cfg,
-        crate_name.to_string(),
-        false,
+        crate_name: crate_name.to_string(),
+        passed: false,
         inputs,
         cache,
         stages,
-        Vec::new(),
-        Vec::new(),
+        theorems: Vec::new(),
+        counterexamples: Vec::new(),
         errors,
-        structured,
-        None,
-        None,
+        structured_diagnostics: structured,
+        extract_exit_code: None,
+        lean_exit_code: None,
         diagnostics,
         doctor,
         runtime,
         baseline_audit,
-        None,
-        None,
-        None,
-        Vec::new(),
-        required_count,
+        comparator: None,
+        coverage: None,
+        native_clamp_audit: None,
+        pending_obligations: Vec::new(),
+        required_theorems: required_count,
         started,
-    )
+    })
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(super) fn build_report_from_parts(
-    cfg: &ResolvedVerifyConfig,
-    crate_name: String,
-    passed: bool,
-    inputs: InputDigests,
-    cache: CacheReport,
-    stages: StageBreakdown,
-    theorems: Vec<TheoremReport>,
-    counterexamples: Vec<String>,
-    errors: Vec<String>,
-    structured_diagnostics: Vec<StructuredDiagnostic>,
-    extract_exit_code: Option<i32>,
-    lean_exit_code: Option<i32>,
-    diagnostics: String,
-    doctor: DoctorReport,
-    runtime: RuntimeProbeReport,
-    baseline_audit: Option<BaselineAudit>,
-    comparator: Option<ComparatorReport>,
-    coverage: Option<CoverageReport>,
-    native_clamp_audit: Option<NativeClampAuditReport>,
-    pending_obligations: Vec<PendingObligation>,
-    required_theorems: usize,
-    started: Instant,
-) -> VerifyReport {
+pub(super) struct ReportParts<'a> {
+    pub(super) cfg: &'a ResolvedVerifyConfig,
+    pub(super) crate_name: String,
+    pub(super) passed: bool,
+    pub(super) inputs: InputDigests,
+    pub(super) cache: CacheReport,
+    pub(super) stages: StageBreakdown,
+    pub(super) theorems: Vec<TheoremReport>,
+    pub(super) counterexamples: Vec<String>,
+    pub(super) errors: Vec<String>,
+    pub(super) structured_diagnostics: Vec<StructuredDiagnostic>,
+    pub(super) extract_exit_code: Option<i32>,
+    pub(super) lean_exit_code: Option<i32>,
+    pub(super) diagnostics: String,
+    pub(super) doctor: DoctorReport,
+    pub(super) runtime: RuntimeProbeReport,
+    pub(super) baseline_audit: Option<BaselineAudit>,
+    pub(super) comparator: Option<ComparatorReport>,
+    pub(super) coverage: Option<CoverageReport>,
+    pub(super) native_clamp_audit: Option<NativeClampAuditReport>,
+    pub(super) pending_obligations: Vec<PendingObligation>,
+    pub(super) required_theorems: usize,
+    pub(super) started: Instant,
+}
+
+pub(super) fn build_report_from_parts(parts: ReportParts<'_>) -> VerifyReport {
+    let ReportParts {
+        cfg,
+        crate_name,
+        passed,
+        inputs,
+        cache,
+        stages,
+        theorems,
+        counterexamples,
+        errors,
+        structured_diagnostics,
+        extract_exit_code,
+        lean_exit_code,
+        diagnostics,
+        doctor,
+        runtime,
+        baseline_audit,
+        comparator,
+        coverage,
+        native_clamp_audit,
+        pending_obligations,
+        required_theorems,
+        started,
+    } = parts;
     let diagnostic_only = cfg.mode == VerificationMode::Lightweight;
     let passed_count = if passed {
         theorems.iter().filter(|t| t.verified).count()

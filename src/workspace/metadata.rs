@@ -1,15 +1,27 @@
 use super::*;
 
-#[allow(clippy::too_many_arguments)]
+pub(super) struct OfflineMetadataRequest<'a> {
+    pub(super) located: &'a LocatedWorkspace,
+    pub(super) static_crates: &'a BTreeSet<PathBuf>,
+    pub(super) opts: &'a WorkspaceBuildOptions<'a>,
+    pub(super) cargo_bin: &'a Path,
+    pub(super) base_env: &'a BTreeMap<String, String>,
+    pub(super) temp_root: &'a Path,
+    pub(super) target_dir: &'a Path,
+}
+
 pub(super) fn run_offline_metadata(
-    located: &LocatedWorkspace,
-    static_crates: &BTreeSet<PathBuf>,
-    opts: &WorkspaceBuildOptions<'_>,
-    cargo_bin: &Path,
-    base_env: &BTreeMap<String, String>,
-    temp_root: &Path,
-    target_dir: &Path,
+    req: &OfflineMetadataRequest<'_>,
 ) -> Result<(Value, PathBuf), WorkspacePrepError> {
+    let &OfflineMetadataRequest {
+        located,
+        static_crates,
+        opts,
+        cargo_bin,
+        base_env,
+        temp_root,
+        target_dir,
+    } = req;
     let (meta_manifest, meta_base_root) = if located.has_lockfile {
         (located.target_manifest.clone(), located.ws_root.clone())
     } else {
@@ -350,6 +362,11 @@ pub(super) fn verify_and_refine_closure_features(
         compute_build_graph_features(&normal, &pkg_id_by_name, &manifests, ws_deps, ws_parsed)?;
     let active_build_ids: BTreeSet<String> = build.feats.keys().cloned().collect();
     reject_reachable_target_cfg_deps(&active_build_ids, &manifests, &pkg_by_id)?;
+    let edge_audit_ctx = EdgeAuditCtx {
+        manifests: &manifests,
+        pkg_by_id: &pkg_by_id,
+        ws_deps,
+    };
     verify_unvisited_build_edges_are_inactive_optional(
         &active_normal_ids,
         &active_build_ids,
@@ -357,9 +374,7 @@ pub(super) fn verify_and_refine_closure_features(
         build_edges,
         &normal.enables,
         &build.enables,
-        &manifests,
-        &pkg_by_id,
-        ws_deps,
+        &edge_audit_ctx,
     )?;
 
     let shared_ids: BTreeSet<String> = active_normal_ids
@@ -397,6 +412,21 @@ pub(super) fn verify_and_refine_closure_features(
     Ok(())
 }
 
+pub(super) struct EdgeAuditCtx<'a> {
+    pub(super) manifests: &'a BTreeMap<String, toml::Value>,
+    pub(super) pkg_by_id: &'a BTreeMap<String, String>,
+    pub(super) ws_deps: Option<&'a toml::map::Map<String, toml::Value>>,
+}
+
+pub(super) struct SectionEdgeAudit<'a> {
+    pub(super) src_ids: &'a BTreeSet<String>,
+    pub(super) active_dst_ids: &'a BTreeSet<String>,
+    pub(super) edges: &'a BTreeMap<String, Vec<String>>,
+    pub(super) src_enables: &'a BTreeMap<String, BTreeSet<String>>,
+    pub(super) sections: &'a [&'a str],
+    pub(super) graph_kind: &'a str,
+}
+
 pub(super) fn verify_unvisited_normal_edges_are_inactive_optional(
     active_normal_ids: &BTreeSet<String>,
     normal_edges: &BTreeMap<String, Vec<String>>,
@@ -405,20 +435,24 @@ pub(super) fn verify_unvisited_normal_edges_are_inactive_optional(
     pkg_by_id: &BTreeMap<String, String>,
     ws_deps: Option<&toml::map::Map<String, toml::Value>>,
 ) -> Result<(), WorkspacePrepError> {
-    verify_unvisited_edges_for_section(
-        active_normal_ids,
-        active_normal_ids,
-        normal_edges,
-        normal_enables,
+    let ctx = EdgeAuditCtx {
         manifests,
         pkg_by_id,
         ws_deps,
-        &["dependencies"],
-        "normal",
+    };
+    verify_unvisited_edges_for_section(
+        &SectionEdgeAudit {
+            src_ids: active_normal_ids,
+            active_dst_ids: active_normal_ids,
+            edges: normal_edges,
+            src_enables: normal_enables,
+            sections: &["dependencies"],
+            graph_kind: "normal",
+        },
+        &ctx,
     )
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) fn verify_unvisited_build_edges_are_inactive_optional(
     active_normal_ids: &BTreeSet<String>,
     active_build_ids: &BTreeSet<String>,
@@ -426,57 +460,60 @@ pub(super) fn verify_unvisited_build_edges_are_inactive_optional(
     build_edges: &BTreeMap<String, Vec<String>>,
     normal_enables: &BTreeMap<String, BTreeSet<String>>,
     build_enables: &BTreeMap<String, BTreeSet<String>>,
-    manifests: &BTreeMap<String, toml::Value>,
-    pkg_by_id: &BTreeMap<String, String>,
-    ws_deps: Option<&toml::map::Map<String, toml::Value>>,
+    ctx: &EdgeAuditCtx<'_>,
 ) -> Result<(), WorkspacePrepError> {
     verify_unvisited_edges_for_section(
-        active_normal_ids,
-        active_build_ids,
-        build_edges,
-        normal_enables,
-        manifests,
-        pkg_by_id,
-        ws_deps,
-        BUILD_DEP_SECTIONS,
-        "build",
+        &SectionEdgeAudit {
+            src_ids: active_normal_ids,
+            active_dst_ids: active_build_ids,
+            edges: build_edges,
+            src_enables: normal_enables,
+            sections: BUILD_DEP_SECTIONS,
+            graph_kind: "build",
+        },
+        ctx,
     )?;
     verify_unvisited_edges_for_section(
-        active_build_ids,
-        active_build_ids,
-        normal_edges,
-        build_enables,
-        manifests,
-        pkg_by_id,
-        ws_deps,
-        &["dependencies"],
-        "build",
+        &SectionEdgeAudit {
+            src_ids: active_build_ids,
+            active_dst_ids: active_build_ids,
+            edges: normal_edges,
+            src_enables: build_enables,
+            sections: &["dependencies"],
+            graph_kind: "build",
+        },
+        ctx,
     )?;
     verify_unvisited_edges_for_section(
-        active_build_ids,
-        active_build_ids,
-        build_edges,
-        build_enables,
-        manifests,
-        pkg_by_id,
-        ws_deps,
-        BUILD_DEP_SECTIONS,
-        "build",
+        &SectionEdgeAudit {
+            src_ids: active_build_ids,
+            active_dst_ids: active_build_ids,
+            edges: build_edges,
+            src_enables: build_enables,
+            sections: BUILD_DEP_SECTIONS,
+            graph_kind: "build",
+        },
+        ctx,
     )
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) fn verify_unvisited_edges_for_section(
-    src_ids: &BTreeSet<String>,
-    active_dst_ids: &BTreeSet<String>,
-    edges: &BTreeMap<String, Vec<String>>,
-    src_enables: &BTreeMap<String, BTreeSet<String>>,
-    manifests: &BTreeMap<String, toml::Value>,
-    pkg_by_id: &BTreeMap<String, String>,
-    ws_deps: Option<&toml::map::Map<String, toml::Value>>,
-    sections: &[&str],
-    graph_kind: &str,
+    audit: &SectionEdgeAudit<'_>,
+    ctx: &EdgeAuditCtx<'_>,
 ) -> Result<(), WorkspacePrepError> {
+    let &SectionEdgeAudit {
+        src_ids,
+        active_dst_ids,
+        edges,
+        src_enables,
+        sections,
+        graph_kind,
+    } = audit;
+    let &EdgeAuditCtx {
+        manifests,
+        pkg_by_id,
+        ws_deps,
+    } = ctx;
     let empty_enables = BTreeSet::new();
     for src_id in src_ids {
         let Some(dsts) = edges.get(src_id) else {

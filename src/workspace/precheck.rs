@@ -41,16 +41,15 @@ pub(super) fn static_precheck_workspace(
                 p
             }
         };
-        let extra = precheck_single_manifest(
-            &located.ws_root,
-            &canon,
-            &crate_dir,
-            &parsed,
+        let mut precheck_ctx = ManifestPrecheckCtx {
+            ws_root: &located.ws_root,
+            canon_manifest: &canon,
+            crate_dir: &crate_dir,
             ws_deps,
-            is_reachable,
-            &mut queue,
-            &mut dep_edges,
-        )?;
+            queue: &mut queue,
+            dep_edges: &mut dep_edges,
+        };
+        let extra = precheck_single_manifest(&mut precheck_ctx, &parsed, is_reachable)?;
         if is_reachable {
             reachable_manifests.insert(canon);
             reachable_dirs.insert(crate_dir.clone());
@@ -169,44 +168,33 @@ pub(super) fn seed_precheck_queue(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
+pub(super) struct ManifestPrecheckCtx<'a> {
+    pub(super) ws_root: &'a Path,
+    pub(super) canon_manifest: &'a Path,
+    pub(super) crate_dir: &'a Path,
+    pub(super) ws_deps: Option<&'a toml::map::Map<String, toml::Value>>,
+    pub(super) queue: &'a mut VecDeque<(PathBuf, bool)>,
+    pub(super) dep_edges: &'a mut BTreeMap<PathBuf, BTreeSet<PathBuf>>,
+}
+
 pub(super) fn precheck_single_manifest(
-    ws_root: &Path,
-    canon_manifest: &Path,
-    crate_dir: &Path,
+    ctx: &mut ManifestPrecheckCtx<'_>,
     parsed: &toml::Value,
-    ws_deps: Option<&toml::map::Map<String, toml::Value>>,
     is_reachable: bool,
-    queue: &mut VecDeque<(PathBuf, bool)>,
-    dep_edges: &mut BTreeMap<PathBuf, BTreeSet<PathBuf>>,
 ) -> Result<BTreeSet<PathBuf>, WorkspacePrepError> {
-    precheck_patch_and_replace(crate_dir, ws_root, parsed, Some(queue), is_reachable)?;
-    let extra_files = precheck_package_file_paths(ws_root, crate_dir, parsed)?;
-    precheck_manifest_dep_sections(
-        ws_root,
-        canon_manifest,
-        crate_dir,
+    precheck_patch_and_replace(
+        ctx.crate_dir,
+        ctx.ws_root,
         parsed,
-        ws_deps,
+        Some(ctx.queue),
         is_reachable,
-        "",
-        queue,
-        dep_edges,
     )?;
+    let extra_files = precheck_package_file_paths(ctx.ws_root, ctx.crate_dir, parsed)?;
+    precheck_manifest_dep_sections(ctx, parsed, is_reachable, "")?;
     if let Some(targets) = parsed.get("target").and_then(toml::Value::as_table) {
         for (cfg_key, tgt_val) in targets {
             let prefix = format!("target.{cfg_key}.");
-            precheck_manifest_dep_sections(
-                ws_root,
-                canon_manifest,
-                crate_dir,
-                tgt_val,
-                ws_deps,
-                is_reachable,
-                &prefix,
-                queue,
-                dep_edges,
-            )?;
+            precheck_manifest_dep_sections(ctx, tgt_val, is_reachable, &prefix)?;
         }
     }
     Ok(extra_files)
@@ -233,17 +221,11 @@ pub(super) fn reject_duplicate_legacy_dep_sections(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) fn precheck_manifest_dep_sections(
-    ws_root: &Path,
-    canon_manifest: &Path,
-    crate_dir: &Path,
+    ctx: &mut ManifestPrecheckCtx<'_>,
     table_owner: &toml::Value,
-    ws_deps: Option<&toml::map::Map<String, toml::Value>>,
     is_reachable: bool,
     prefix: &str,
-    queue: &mut VecDeque<(PathBuf, bool)>,
-    dep_edges: &mut BTreeMap<PathBuf, BTreeSet<PathBuf>>,
 ) -> Result<(), WorkspacePrepError> {
     reject_duplicate_legacy_dep_sections(table_owner, prefix)?;
     for (section, strict_dep, track_cycle) in [
@@ -255,18 +237,7 @@ pub(super) fn precheck_manifest_dep_sections(
     ] {
         if let Some(tbl) = table_owner.get(section).and_then(toml::Value::as_table) {
             let lbl = format!("{prefix}{section}");
-            precheck_dep_table(
-                ws_root,
-                canon_manifest,
-                crate_dir,
-                tbl,
-                ws_deps,
-                strict_dep,
-                track_cycle,
-                &lbl,
-                queue,
-                dep_edges,
-            )?;
+            precheck_dep_table(ctx, tbl, strict_dep, track_cycle, &lbl)?;
         }
     }
     Ok(())
@@ -405,18 +376,12 @@ pub(super) fn reject_excluded_dir_path(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) fn precheck_dep_table(
-    ws_root: &Path,
-    canon_manifest: &Path,
-    crate_dir: &Path,
+    ctx: &mut ManifestPrecheckCtx<'_>,
     tbl: &toml::map::Map<String, toml::Value>,
-    ws_deps: Option<&toml::map::Map<String, toml::Value>>,
     strict_dep: bool,
     track_cycle: bool,
     section: &str,
-    queue: &mut VecDeque<(PathBuf, bool)>,
-    dep_edges: &mut BTreeMap<PathBuf, BTreeSet<PathBuf>>,
 ) -> Result<(), WorkspacePrepError> {
     for (dep_key, dep_val) in tbl {
         let label = format!("{section}.{dep_key}");
@@ -430,54 +395,45 @@ pub(super) fn precheck_dep_table(
         }
         if let Some(path_str) = dep_val.get("path").and_then(toml::Value::as_str) {
             let dep_dir =
-                validate_path_within_workspace(crate_dir, path_str, ws_root, &label, true)?;
+                validate_path_within_workspace(ctx.crate_dir, path_str, ctx.ws_root, &label, true)?;
             let dep_manifest =
-                validate_existing_file_inside(&dep_dir.join("Cargo.toml"), ws_root, &label)?;
+                validate_existing_file_inside(&dep_dir.join("Cargo.toml"), ctx.ws_root, &label)?;
             if track_cycle {
-                dep_edges
-                    .entry(canon_manifest.to_path_buf())
+                ctx.dep_edges
+                    .entry(ctx.canon_manifest.to_path_buf())
                     .or_default()
                     .insert(dep_manifest.clone());
             }
-            queue.push_back((dep_manifest, strict_dep));
+            ctx.queue.push_back((dep_manifest, strict_dep));
             continue;
         }
         if dep_val.get("workspace").and_then(toml::Value::as_bool) == Some(true) {
             precheck_workspace_inherited_dep(
-                ws_root,
-                canon_manifest,
+                ctx,
                 dep_key,
                 dep_val,
-                ws_deps,
                 strict_dep,
                 track_cycle,
                 &label,
-                queue,
-                dep_edges,
             )?;
         }
     }
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) fn precheck_workspace_inherited_dep(
-    ws_root: &Path,
-    canon_manifest: &Path,
+    ctx: &mut ManifestPrecheckCtx<'_>,
     dep_key: &str,
     dep_val: &toml::Value,
-    ws_deps: Option<&toml::map::Map<String, toml::Value>>,
     strict_dep: bool,
     track_cycle: bool,
     label: &str,
-    queue: &mut VecDeque<(PathBuf, bool)>,
-    dep_edges: &mut BTreeMap<PathBuf, BTreeSet<PathBuf>>,
 ) -> Result<(), WorkspacePrepError> {
     let lookup = dep_val
         .get("package")
         .and_then(toml::Value::as_str)
         .unwrap_or(dep_key);
-    let Some(ws_spec) = ws_deps.and_then(|m| m.get(lookup)) else {
+    let Some(ws_spec) = ctx.ws_deps.and_then(|m| m.get(lookup)) else {
         let msg = format!(
             "dependency `{label}` specifies `workspace = true`, but `{lookup}` is missing from [workspace.dependencies]"
         );
@@ -492,16 +448,17 @@ pub(super) fn precheck_workspace_inherited_dep(
         ));
     }
     if let Some(path_str) = ws_spec.get("path").and_then(toml::Value::as_str) {
-        let dep_dir = validate_path_within_workspace(ws_root, path_str, ws_root, label, true)?;
+        let dep_dir =
+            validate_path_within_workspace(ctx.ws_root, path_str, ctx.ws_root, label, true)?;
         let dep_manifest =
-            validate_existing_file_inside(&dep_dir.join("Cargo.toml"), ws_root, label)?;
+            validate_existing_file_inside(&dep_dir.join("Cargo.toml"), ctx.ws_root, label)?;
         if track_cycle {
-            dep_edges
-                .entry(canon_manifest.to_path_buf())
+            ctx.dep_edges
+                .entry(ctx.canon_manifest.to_path_buf())
                 .or_default()
                 .insert(dep_manifest.clone());
         }
-        queue.push_back((dep_manifest, strict_dep));
+        ctx.queue.push_back((dep_manifest, strict_dep));
     }
     Ok(())
 }

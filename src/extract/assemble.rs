@@ -337,18 +337,21 @@ pub(super) fn render_single_module(
     let mut body_parts: Vec<String> = Vec::new();
     let mut kept_any_decl = false;
 
+    let filter = ModuleRenderFilter {
+        profile,
+        keep_trait_impls,
+        only_defs,
+        derive_sites,
+    };
+    let mut accum = ModuleDeclAccum {
+        seen_fqns,
+        declarations,
+    };
+
     for item in &parsed.items {
-        if let Some(chunk) = render_module_item(
-            item,
-            &parsed.name,
-            profile,
-            keep_trait_impls,
-            only_defs,
-            derive_sites,
-            seen_fqns,
-            declarations,
-            &mut kept_any_decl,
-        )? {
+        if let Some(chunk) =
+            render_module_item(item, &parsed.name, &filter, &mut accum, &mut kept_any_decl)?
+        {
             body_parts.push(chunk);
         }
     }
@@ -360,21 +363,37 @@ pub(super) fn render_single_module(
     Ok(wrap_module_section(parsed, profile, &body_parts))
 }
 
-#[allow(clippy::too_many_arguments)]
+pub(super) struct ModuleRenderFilter<'a> {
+    pub(super) profile: RuntimeProfile,
+    pub(super) keep_trait_impls: bool,
+    pub(super) only_defs: &'a BTreeSet<&'a str>,
+    pub(super) derive_sites: &'a [DeriveSite],
+}
+
+pub(super) struct ModuleDeclAccum<'a> {
+    pub(super) seen_fqns: &'a mut BTreeMap<String, String>,
+    pub(super) declarations: &'a mut Vec<ExtractedLeanDecl>,
+}
+
+pub(super) struct DeclMetadata<'a> {
+    pub(super) short_name: Option<&'a str>,
+    pub(super) fqn: Option<&'a str>,
+    pub(super) rust_doc_path: Option<&'a str>,
+    pub(super) source_file: Option<&'a str>,
+    pub(super) source_line: Option<usize>,
+    pub(super) source_col: Option<usize>,
+}
+
 pub(super) fn render_module_item(
     item: &ModuleItem,
     mod_name: &str,
-    profile: RuntimeProfile,
-    keep_trait_impls: bool,
-    only_defs: &BTreeSet<&str>,
-    derive_sites: &[DeriveSite],
-    seen_fqns: &mut BTreeMap<String, String>,
-    declarations: &mut Vec<ExtractedLeanDecl>,
+    filter: &ModuleRenderFilter<'_>,
+    accum: &mut ModuleDeclAccum<'_>,
     kept_any_decl: &mut bool,
 ) -> Result<Option<String>> {
     match item {
         ModuleItem::Directive(line) => {
-            Ok(directive_allowed_for_profile(line.trim(), profile).then(|| line.clone()))
+            Ok(directive_allowed_for_profile(line.trim(), filter.profile).then(|| line.clone()))
         }
         ModuleItem::ScopeLine(line) => Ok(Some(line.clone())),
         ModuleItem::Decl {
@@ -387,38 +406,26 @@ pub(super) fn render_module_item(
             source_col,
             ..
         } => {
-            if !should_keep_decl(
-                short_name.as_deref(),
-                fqn.as_deref(),
-                rust_doc_path.as_deref(),
-                source_file.as_deref(),
-                *source_line,
-                *source_col,
-                profile,
-                keep_trait_impls,
-                only_defs,
-                derive_sites,
-            ) {
+            let meta = DeclMetadata {
+                short_name: short_name.as_deref(),
+                fqn: fqn.as_deref(),
+                rust_doc_path: rust_doc_path.as_deref(),
+                source_file: source_file.as_deref(),
+                source_line: *source_line,
+                source_col: *source_col,
+            };
+            if !should_keep_decl(&meta, filter) {
                 return Ok(None);
             }
-            if let Some(ref full_name) = fqn {
-                register_unique_decl(
-                    full_name,
-                    mod_name,
-                    rust_doc_path,
-                    source_file,
-                    *source_line,
-                    *source_col,
-                    seen_fqns,
-                    declarations,
-                )?;
+            if let Some(full_name) = meta.fqn {
+                register_unique_decl(full_name, mod_name, &meta, accum)?;
             } else if !is_unnamed_allowed_decl(text) {
                 let preview: String = text.trim().chars().take(120).collect();
                 bail!(
                     "failed to extract declaration name in module `{mod_name}`; refusing unnamed declaration: `{preview}`"
                 );
             }
-            let cleaned = if profile == RuntimeProfile::MinimalPrelude {
+            let cleaned = if filter.profile == RuntimeProfile::MinimalPrelude {
                 strip_minimal_aeneas_attributes(text)
             } else {
                 text.clone()
@@ -432,29 +439,27 @@ pub(super) fn render_module_item(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) fn register_unique_decl(
     full_name: &str,
     mod_name: &str,
-    rust_doc_path: &Option<String>,
-    source_file: &Option<String>,
-    source_line: Option<usize>,
-    source_col: Option<usize>,
-    seen_fqns: &mut BTreeMap<String, String>,
-    declarations: &mut Vec<ExtractedLeanDecl>,
+    meta: &DeclMetadata<'_>,
+    accum: &mut ModuleDeclAccum<'_>,
 ) -> Result<()> {
-    if let Some(prev_mod) = seen_fqns.insert(full_name.to_string(), mod_name.to_string()) {
+    if let Some(prev_mod) = accum
+        .seen_fqns
+        .insert(full_name.to_string(), mod_name.to_string())
+    {
         bail!(
             "ambiguous duplicate Lean declaration `{full_name}` defined in `{prev_mod}` and `{mod_name}`"
         );
     }
-    declarations.push(ExtractedLeanDecl {
+    accum.declarations.push(ExtractedLeanDecl {
         lean_fqn: full_name.to_string(),
         module_name: mod_name.to_string(),
-        rust_doc_path: rust_doc_path.clone(),
-        source_file: source_file.clone(),
-        source_line,
-        source_col,
+        rust_doc_path: meta.rust_doc_path.map(str::to_string),
+        source_file: meta.source_file.map(str::to_string),
+        source_line: meta.source_line,
+        source_col: meta.source_col,
     });
     Ok(())
 }
@@ -508,42 +513,30 @@ pub(super) fn directive_allowed_for_profile(trimmed: &str, profile: RuntimeProfi
     true
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(super) fn should_keep_decl(
-    short_name: Option<&str>,
-    fqn: Option<&str>,
-    rust_doc_path: Option<&str>,
-    source_file: Option<&str>,
-    source_line: Option<usize>,
-    source_col: Option<usize>,
-    profile: RuntimeProfile,
-    keep_trait_impls: bool,
-    only_defs: &BTreeSet<&str>,
-    derive_sites: &[DeriveSite],
-) -> bool {
+pub(super) fn should_keep_decl(meta: &DeclMetadata<'_>, filter: &ModuleRenderFilter<'_>) -> bool {
     // Under `aeneas_core`, NEVER filter trait impls or `impl_def`.
     // Under `minimal_prelude`, ONLY filter a trait impl when verified `#[derive(...)]`
     // provenance confirms it was compiler-generated for that target type and trait.
     // Handwritten standard trait impls (e.g. `impl Default for Policy`) are NEVER blindly
     // dropped by name prefix.
-    if profile == RuntimeProfile::MinimalPrelude
-        && !keep_trait_impls
+    if filter.profile == RuntimeProfile::MinimalPrelude
+        && !filter.keep_trait_impls
         && is_verified_derive_helper_decl(
-            rust_doc_path,
-            source_file,
-            source_line,
-            source_col,
-            derive_sites,
+            meta.rust_doc_path,
+            meta.source_file,
+            meta.source_line,
+            meta.source_col,
+            filter.derive_sites,
         )
     {
         return false;
     }
-    if only_defs.is_empty() {
+    if filter.only_defs.is_empty() {
         return true;
     }
-    match (short_name, fqn) {
-        (Some(s), Some(f)) => only_defs.contains(s) || only_defs.contains(f),
-        (Some(s), None) => only_defs.contains(s),
+    match (meta.short_name, meta.fqn) {
+        (Some(s), Some(f)) => filter.only_defs.contains(s) || filter.only_defs.contains(f),
+        (Some(s), None) => filter.only_defs.contains(s),
         _ => true,
     }
 }

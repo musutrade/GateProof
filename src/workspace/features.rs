@@ -29,18 +29,21 @@ pub(super) fn compute_normal_graph_features(
     visited.insert(target_id.to_string());
     queue.push_back(target_id.to_string());
 
-    propagate_dep_sections_features(
-        &mut queue,
-        &mut visited,
-        &mut feats,
-        &mut enables,
-        &mut all_dep_reqs,
-        &["dependencies"],
+    let mut state = FeaturePropagationState {
+        queue: &mut queue,
+        visited: &mut visited,
+        feats: &mut feats,
+        enables: &mut enables,
+        all_dep_reqs: &mut all_dep_reqs,
+    };
+    let graph_ctx = FeatureGraphCtx {
         pkg_id_by_name,
         manifests,
         ws_deps,
         ws_parsed,
-    )?;
+    };
+
+    propagate_dep_sections_features(&mut state, &["dependencies"], &graph_ctx)?;
     Ok(GraphFeatures {
         feats,
         enables,
@@ -62,6 +65,19 @@ pub(super) fn compute_build_graph_features(
     let mut queue = VecDeque::new();
     let empty_enables = BTreeSet::new();
     let empty_reqs = BTreeMap::new();
+    let graph_ctx = FeatureGraphCtx {
+        pkg_id_by_name,
+        manifests,
+        ws_deps,
+        ws_parsed,
+    };
+    let mut state = FeaturePropagationState {
+        queue: &mut queue,
+        visited: &mut visited,
+        feats: &mut feats,
+        enables: &mut enables,
+        all_dep_reqs: &mut all_dep_reqs,
+    };
     for pkg_id in normal.feats.keys() {
         let Some(manifest) = manifests.get(pkg_id) else {
             continue;
@@ -74,28 +90,12 @@ pub(super) fn compute_build_graph_features(
                 section,
                 dep_enables,
                 dep_reqs,
-                ws_deps,
-                ws_parsed,
-                pkg_id_by_name,
-                manifests,
-                &mut visited,
-                &mut feats,
-                &mut queue,
+                &graph_ctx,
+                &mut state,
             )?;
         }
     }
-    propagate_dep_sections_features(
-        &mut queue,
-        &mut visited,
-        &mut feats,
-        &mut enables,
-        &mut all_dep_reqs,
-        NORMAL_AND_BUILD_DEP_SECTIONS,
-        pkg_id_by_name,
-        manifests,
-        ws_deps,
-        ws_parsed,
-    )?;
+    propagate_dep_sections_features(&mut state, NORMAL_AND_BUILD_DEP_SECTIONS, &graph_ctx)?;
     Ok(GraphFeatures {
         feats,
         enables,
@@ -103,65 +103,70 @@ pub(super) fn compute_build_graph_features(
     })
 }
 
-#[allow(clippy::too_many_arguments)]
+pub(super) struct FeatureGraphCtx<'a> {
+    pub(super) pkg_id_by_name: &'a BTreeMap<String, String>,
+    pub(super) manifests: &'a BTreeMap<String, toml::Value>,
+    pub(super) ws_deps: Option<&'a toml::map::Map<String, toml::Value>>,
+    pub(super) ws_parsed: Option<&'a toml::Value>,
+}
+
+pub(super) struct FeaturePropagationState<'a> {
+    pub(super) queue: &'a mut VecDeque<String>,
+    pub(super) visited: &'a mut BTreeSet<String>,
+    pub(super) feats: &'a mut BTreeMap<String, BTreeSet<String>>,
+    pub(super) enables: &'a mut BTreeMap<String, BTreeSet<String>>,
+    pub(super) all_dep_reqs: &'a mut BTreeMap<String, BTreeMap<String, BTreeSet<String>>>,
+}
+
 pub(super) fn propagate_dep_sections_features(
-    queue: &mut VecDeque<String>,
-    visited: &mut BTreeSet<String>,
-    feats: &mut BTreeMap<String, BTreeSet<String>>,
-    enables: &mut BTreeMap<String, BTreeSet<String>>,
-    all_dep_reqs: &mut BTreeMap<String, BTreeMap<String, BTreeSet<String>>>,
+    state: &mut FeaturePropagationState<'_>,
     sections: &[&str],
-    pkg_id_by_name: &BTreeMap<String, String>,
-    manifests: &BTreeMap<String, toml::Value>,
-    ws_deps: Option<&toml::map::Map<String, toml::Value>>,
-    ws_parsed: Option<&toml::Value>,
+    ctx: &FeatureGraphCtx<'_>,
 ) -> Result<(), WorkspacePrepError> {
-    while let Some(cur_id) = queue.pop_front() {
-        let Some(manifest) = manifests.get(&cur_id) else {
+    while let Some(cur_id) = state.queue.pop_front() {
+        let Some(manifest) = ctx.manifests.get(&cur_id) else {
             continue;
         };
-        let initial = feats.get(&cur_id).cloned().unwrap_or_default();
+        let initial = state.feats.get(&cur_id).cloned().unwrap_or_default();
         let (expanded, dep_enables, dep_reqs) = expand_pkg_features(manifest, &initial);
-        feats.insert(cur_id.clone(), expanded);
-        let pkg_enables = enables.entry(cur_id.clone()).or_default();
+        state.feats.insert(cur_id.clone(), expanded);
+        let pkg_enables = state.enables.entry(cur_id.clone()).or_default();
         pkg_enables.extend(dep_enables);
-        let pkg_reqs = all_dep_reqs.entry(cur_id.clone()).or_default();
+        let pkg_enables_snapshot = pkg_enables.clone();
+        let pkg_reqs = state.all_dep_reqs.entry(cur_id.clone()).or_default();
         for (dep_k, sub_feats) in dep_reqs {
             pkg_reqs.entry(dep_k).or_default().extend(sub_feats);
         }
+        let pkg_reqs_snapshot = pkg_reqs.clone();
         for &section in sections {
             apply_section_dep_edges(
                 manifest,
                 section,
-                pkg_enables,
-                pkg_reqs,
-                ws_deps,
-                ws_parsed,
-                pkg_id_by_name,
-                manifests,
-                visited,
-                feats,
-                queue,
+                &pkg_enables_snapshot,
+                &pkg_reqs_snapshot,
+                ctx,
+                state,
             )?;
         }
     }
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) fn apply_section_dep_edges(
     manifest: &toml::Value,
     section: &str,
     dep_enables: &BTreeSet<String>,
     dep_reqs: &BTreeMap<String, BTreeSet<String>>,
-    ws_deps: Option<&toml::map::Map<String, toml::Value>>,
-    ws_parsed: Option<&toml::Value>,
-    pkg_id_by_name: &BTreeMap<String, String>,
-    manifests: &BTreeMap<String, toml::Value>,
-    visited: &mut BTreeSet<String>,
-    feats: &mut BTreeMap<String, BTreeSet<String>>,
-    queue: &mut VecDeque<String>,
+    ctx: &FeatureGraphCtx<'_>,
+    state: &mut FeaturePropagationState<'_>,
 ) -> Result<(), WorkspacePrepError> {
+    let ws_deps = ctx.ws_deps;
+    let ws_parsed = ctx.ws_parsed;
+    let pkg_id_by_name = ctx.pkg_id_by_name;
+    let manifests = ctx.manifests;
+    let visited = &mut *state.visited;
+    let feats = &mut *state.feats;
+    let queue = &mut *state.queue;
     let Some(tbl) = manifest.get(section).and_then(toml::Value::as_table) else {
         return Ok(());
     };

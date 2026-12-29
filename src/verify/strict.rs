@@ -1,17 +1,30 @@
 use super::*;
 
-#[allow(clippy::too_many_arguments)]
+pub(super) struct StrictExtractFailure<'a> {
+    pub(super) contract: &'a ResolvedContract,
+    pub(super) crate_name: &'a str,
+    pub(super) crate_dir: &'a Path,
+    pub(super) extract_code: Option<i32>,
+    pub(super) extract_output: crate::process::CommandOutput,
+    pub(super) assembly_error: Option<String>,
+    pub(super) external_diags: Vec<StructuredDiagnostic>,
+    pub(super) native_clamp_audit: Option<NativeClampAuditReport>,
+}
+
 pub(super) fn build_strict_extract_or_assemble_failure(
     ctx: VerifyContext<'_>,
-    contract: &ResolvedContract,
-    crate_name: &str,
-    crate_dir: &Path,
-    extract_code: Option<i32>,
-    extract_output: crate::process::CommandOutput,
-    assembly_error: Option<String>,
-    external_diags: Vec<StructuredDiagnostic>,
-    native_clamp_audit: Option<NativeClampAuditReport>,
+    failure: StrictExtractFailure<'_>,
 ) -> VerifyReport {
+    let StrictExtractFailure {
+        contract,
+        crate_name,
+        crate_dir,
+        extract_code,
+        extract_output,
+        assembly_error,
+        external_diags,
+        native_clamp_audit,
+    } = failure;
     let needs_lean_kernel = ctx.cfg.mode.is_strict_or_higher();
     let needs_nanoda = ctx.cfg.mode == VerificationMode::Critical;
     let mut stages =
@@ -36,30 +49,30 @@ pub(super) fn build_strict_extract_or_assemble_failure(
         (vec![msg], diags)
     };
 
-    build_report_from_parts(
-        ctx.cfg,
-        crate_name.to_string(),
-        false,
-        ctx.inputs,
-        ctx.cache_report,
+    build_report_from_parts(ReportParts {
+        cfg: ctx.cfg,
+        crate_name: crate_name.to_string(),
+        passed: false,
+        inputs: ctx.inputs,
+        cache: ctx.cache_report,
         stages,
-        Vec::new(),
-        Vec::new(),
+        theorems: Vec::new(),
+        counterexamples: Vec::new(),
         errors,
         structured_diagnostics,
-        extract_code,
-        None,
-        tail_chars(&extract_output.combined(), DIAGNOSTICS_TAIL_BYTES),
-        ctx.doctor,
-        ctx.runtime_inspection.report,
-        ctx.baseline_audit,
-        None,
-        None,
+        extract_exit_code: extract_code,
+        lean_exit_code: None,
+        diagnostics: tail_chars(&extract_output.combined(), DIAGNOSTICS_TAIL_BYTES),
+        doctor: ctx.doctor,
+        runtime: ctx.runtime_inspection.report,
+        baseline_audit: ctx.baseline_audit,
+        comparator: None,
+        coverage: None,
         native_clamp_audit,
-        Vec::new(),
-        contract.theorems.len(),
-        ctx.started,
-    )
+        pending_obligations: Vec::new(),
+        required_theorems: contract.theorems.len(),
+        started: ctx.started,
+    })
 }
 
 pub(super) fn assemble_strict_report(
@@ -109,30 +122,30 @@ pub(super) fn assemble_strict_report(
     let diag_text = tail_chars(&cmp.command_output.combined(), DIAGNOSTICS_TAIL_BYTES);
     let lean_code = cmp.report.exit_code;
 
-    build_report_from_parts(
-        ctx.cfg,
+    build_report_from_parts(ReportParts {
+        cfg: ctx.cfg,
         crate_name,
         passed,
-        ctx.inputs,
-        ctx.cache_report,
+        inputs: ctx.inputs,
+        cache: ctx.cache_report,
         stages,
-        cmp.theorems,
-        cmp.counterexamples,
+        theorems: cmp.theorems,
+        counterexamples: cmp.counterexamples,
         errors,
-        structured,
-        extract_code,
-        lean_code,
-        diag_text,
-        ctx.doctor,
-        ctx.runtime_inspection.report,
-        ctx.baseline_audit,
-        Some(cmp.report),
+        structured_diagnostics: structured,
+        extract_exit_code: extract_code,
+        lean_exit_code: lean_code,
+        diagnostics: diag_text,
+        doctor: ctx.doctor,
+        runtime: ctx.runtime_inspection.report,
+        baseline_audit: ctx.baseline_audit,
+        comparator: Some(cmp.report),
         coverage,
         native_clamp_audit,
-        pending,
-        contract.theorems.len(),
-        ctx.started,
-    )
+        pending_obligations: pending,
+        required_theorems: contract.theorems.len(),
+        started: ctx.started,
+    })
 }
 
 pub(super) fn build_strict_stages(
@@ -355,18 +368,30 @@ pub(super) fn check_starter_forbidden(spec_texts: &[String]) -> Option<String> {
     None
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(super) fn run_coverage_phase(
-    isolated_crate_dir: &Path,
-    crate_ns: &str,
-    crate_rel_dir: &str,
-    cfg_filter: &ActiveCfgFilter,
-    contract: &ResolvedContract,
-    baseline_contract: Option<&ResolvedContract>,
-    extracted_decls: &[ExtractedLeanDecl],
-    proved_theorems: &std::collections::BTreeSet<String>,
-    elaborated_type_constants: &BTreeMap<String, std::collections::BTreeSet<String>>,
-) -> Option<CoverageReport> {
+pub(super) struct CoveragePhaseInput<'a> {
+    pub(super) isolated_crate_dir: &'a Path,
+    pub(super) crate_ns: &'a str,
+    pub(super) crate_rel_dir: &'a str,
+    pub(super) cfg_filter: &'a ActiveCfgFilter,
+    pub(super) contract: &'a ResolvedContract,
+    pub(super) baseline_contract: Option<&'a ResolvedContract>,
+    pub(super) extracted_decls: &'a [ExtractedLeanDecl],
+    pub(super) proved_theorems: &'a std::collections::BTreeSet<String>,
+    pub(super) elaborated_type_constants: &'a BTreeMap<String, std::collections::BTreeSet<String>>,
+}
+
+pub(super) fn run_coverage_phase(input: &CoveragePhaseInput<'_>) -> Option<CoverageReport> {
+    let &CoveragePhaseInput {
+        isolated_crate_dir,
+        crate_ns,
+        crate_rel_dir,
+        cfg_filter,
+        contract,
+        baseline_contract,
+        extracted_decls,
+        proved_theorems,
+        elaborated_type_constants,
+    } = input;
     if !contract.coverage.enabled {
         return None;
     }

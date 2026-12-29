@@ -217,16 +217,16 @@ pub fn run_lake_comparator(input: &ComparatorInput<'_>) -> Result<ComparatorOutc
         timeout_secs: input.contract.lean_timeout_secs,
     };
 
-    let build = compile_and_export_in_sandbox(
-        &sandbox,
+    let build = compile_and_export_in_sandbox(SandboxCompileRequest {
+        sandbox: &sandbox,
         lean,
-        &leanexport,
+        leanexport: &leanexport,
         judge_dir,
-        input.contract,
-        input.runtime_profile,
-        &model_lean_sha256,
-        input.model_cache.as_ref(),
-    )?;
+        contract: input.contract,
+        runtime_profile: input.runtime_profile,
+        model_lean_sha256: &model_lean_sha256,
+        model_cache: input.model_cache.as_ref(),
+    })?;
     if let Some(cache_err) = build.cache_integrity_error {
         return Ok(cache_corruption_outcome(
             input,
@@ -236,17 +236,17 @@ pub fn run_lake_comparator(input: &ComparatorInput<'_>) -> Result<ComparatorOutc
         ));
     }
     if !build.build_ok {
-        let mut outcome = evaluate_comparator_output_with_build(
-            build.output,
-            None,
-            &build.fresh_lean_output,
-            &build.challenge_output,
-            false,
-            input.contract,
-            input.mode,
-            input.runtime_profile,
+        let mut outcome = evaluate_comparator_output_with_build(ComparatorEvalInput {
+            diagnostic_output: build.output,
+            cmp_out: None,
+            fresh_lean_output: &build.fresh_lean_output,
+            challenge_output: &build.challenge_output,
+            lean_build_passed: false,
+            contract: input.contract,
+            mode: input.mode,
+            runtime_profile: input.runtime_profile,
             model_lean_sha256,
-        );
+        });
         outcome.model_cache_report = build.model_cache_report;
         return Ok(outcome);
     }
@@ -269,17 +269,17 @@ pub fn run_lake_comparator(input: &ComparatorInput<'_>) -> Result<ComparatorOutc
     )?;
     let diagnostic_output = merge_command_outputs(build.output, cmp_out.clone());
 
-    let mut outcome = evaluate_comparator_output_with_build(
+    let mut outcome = evaluate_comparator_output_with_build(ComparatorEvalInput {
         diagnostic_output,
-        Some(&cmp_out),
-        &build.fresh_lean_output,
-        &build.challenge_output,
-        true,
-        input.contract,
-        input.mode,
-        input.runtime_profile,
+        cmp_out: Some(&cmp_out),
+        fresh_lean_output: &build.fresh_lean_output,
+        challenge_output: &build.challenge_output,
+        lean_build_passed: true,
+        contract: input.contract,
+        mode: input.mode,
+        runtime_profile: input.runtime_profile,
         model_lean_sha256,
-    );
+    });
     outcome.model_cache_report = build.model_cache_report;
     Ok(outcome)
 }
@@ -340,17 +340,28 @@ fn resolve_readonly_runtime_mount<'a>(
     Ok((Some(rt_root), inspection.runtime_lib_rel.as_deref()))
 }
 
-#[allow(clippy::too_many_arguments)]
-fn compile_and_export_in_sandbox(
-    sandbox: &SandboxSpec<'_>,
-    lean: &Path,
-    leanexport: &Path,
-    judge_dir: &Path,
-    contract: &ResolvedContract,
+struct SandboxCompileRequest<'a> {
+    sandbox: &'a SandboxSpec<'a>,
+    lean: &'a Path,
+    leanexport: &'a Path,
+    judge_dir: &'a Path,
+    contract: &'a ResolvedContract,
     runtime_profile: RuntimeProfile,
-    model_lean_sha256: &str,
-    model_cache: Option<&ModelCacheContext<'_>>,
-) -> Result<SandboxBuildOutput> {
+    model_lean_sha256: &'a str,
+    model_cache: Option<&'a ModelCacheContext<'a>>,
+}
+
+fn compile_and_export_in_sandbox(req: SandboxCompileRequest<'_>) -> Result<SandboxBuildOutput> {
+    let SandboxCompileRequest {
+        sandbox,
+        lean,
+        leanexport,
+        judge_dir,
+        contract,
+        runtime_profile,
+        model_lean_sha256,
+        model_cache,
+    } = req;
     let mut combined_stdout = String::new();
     let mut combined_stderr = String::new();
     let mut fresh_lean_output = String::new();

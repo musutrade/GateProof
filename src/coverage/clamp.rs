@@ -448,22 +448,36 @@ pub(super) fn audit_llbc_call_node(
         return;
     };
     audit_regular_call_kind(
-        call_wrap, call_obj, regular, caller, span, ctx, verified, rejected,
+        &RegularClampCall {
+            call_wrap,
+            call_obj,
+            regular,
+            caller,
+            span,
+            ctx,
+        },
+        verified,
+        rejected,
     );
 }
 
-#[allow(clippy::too_many_arguments)]
+pub(super) struct RegularClampCall<'a> {
+    pub(super) call_wrap: &'a Value,
+    pub(super) call_obj: &'a Value,
+    pub(super) regular: &'a Value,
+    pub(super) caller: &'a str,
+    pub(super) span: Option<&'a Value>,
+    pub(super) ctx: &'a ClampLlbcCtx<'a>,
+}
+
 pub(super) fn audit_regular_call_kind(
-    call_wrap: &Value,
-    call_obj: &Value,
-    regular: &Value,
-    caller: &str,
-    span: Option<&Value>,
-    ctx: &ClampLlbcCtx<'_>,
+    call: &RegularClampCall<'_>,
     verified: &mut Vec<NativeClampCallSite>,
     rejected: &mut Vec<String>,
 ) {
-    let Some(kind) = regular.get("kind") else {
+    let caller = call.caller;
+    let ctx = call.ctx;
+    let Some(kind) = call.regular.get("kind") else {
         rejected.push(format!(
             "caller `{caller}` `Regular` call is missing `kind`"
         ));
@@ -471,17 +485,7 @@ pub(super) fn audit_regular_call_kind(
     };
     if let Some(fun_val) = kind.get("Fun") {
         match fun_val.as_u64() {
-            Some(tid) => audit_regular_fun_clamp_call(
-                call_wrap,
-                call_obj,
-                regular,
-                tid as usize,
-                caller,
-                span,
-                ctx,
-                verified,
-                rejected,
-            ),
+            Some(tid) => audit_regular_fun_clamp_call(call, tid as usize, verified, rejected),
             None => rejected.push(format!(
                 "caller `{caller}` `Regular.kind.Fun` has non-integer target `{fun_val}`"
             )),
@@ -639,18 +643,14 @@ pub(super) fn audit_non_call_fun_target(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) fn audit_regular_fun_clamp_call(
-    call_wrap: &Value,
-    call_obj: &Value,
-    regular: &Value,
+    call: &RegularClampCall<'_>,
     tid: usize,
-    caller: &str,
-    span: Option<&Value>,
-    ctx: &ClampLlbcCtx<'_>,
     verified: &mut Vec<NativeClampCallSite>,
     rejected: &mut Vec<String>,
 ) {
+    let caller = call.caller;
+    let ctx = call.ctx;
     let Some(target) = ctx.fun_decls.get(tid).filter(|d| !d.is_null()) else {
         rejected.push(format!(
             "caller `{caller}` invokes unresolved/null fun_decl[{tid}] (failing closed under native_clamp_adapter)"
@@ -660,9 +660,7 @@ pub(super) fn audit_regular_fun_clamp_call(
     if !is_clamp_fun_decl(target, ctx) {
         return;
     }
-    match verify_static_builtin_ord_clamp_call(
-        call_wrap, call_obj, regular, target, tid, caller, span, ctx,
-    ) {
+    match verify_static_builtin_ord_clamp_call(call, target, tid) {
         Ok(site) => verified.push(site),
         Err(reason) => rejected.push(reason),
     }
@@ -707,17 +705,19 @@ pub(super) fn is_clamp_fun_decl(target: &Value, ctx: &ClampLlbcCtx<'_>) -> bool 
         == Some("clamp")
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) fn verify_static_builtin_ord_clamp_call(
-    call_wrap: &Value,
-    call_obj: &Value,
-    regular: &Value,
+    call: &RegularClampCall<'_>,
     target: &Value,
     tid: usize,
-    caller: &str,
-    span: Option<&Value>,
-    ctx: &ClampLlbcCtx<'_>,
 ) -> std::result::Result<NativeClampCallSite, String> {
+    let &RegularClampCall {
+        call_wrap,
+        call_obj,
+        regular,
+        caller,
+        span,
+        ctx,
+    } = call;
     let target_name = format_llbc_fun_display_name(target);
     let is_local = target
         .get("item_meta")

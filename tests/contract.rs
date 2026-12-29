@@ -1244,7 +1244,7 @@ fn frozen_runtime_v1_manifest_verifies_files_index_rejects_tampering_and_stages_
     use gateprobes_rust_lean::cli::{ToolchainArgs, VerificationMode};
     use gateprobes_rust_lean::runtime::{
         inspect_and_probe_runtime, sha256_bytes, HostToolVersions, ResolvedRuntimeConfig,
-        RuntimeProfile,
+        RuntimeProbeContext, RuntimeProfile,
     };
     use gateprobes_rust_lean::toolchain::discover_toolchain;
 
@@ -1329,16 +1329,16 @@ fn frozen_runtime_v1_manifest_verifies_files_index_rejects_tampering_and_stages_
 
     // 1. Even if caller attempts to replace required_modules with TestFrozenMod only,
     //    B3(a) MUST refuse to report AeneasCore healthy when Aeneas/CoreModels/mathlib are missing.
-    let single_mod_insp = inspect_and_probe_runtime(
-        &cfg,
-        tc.lean.as_deref(),
-        tc.bwrap.as_deref(),
-        &tc.env,
-        Some(&tools),
-        &host_versions,
-        VerificationMode::Critical,
-        &[],
-    );
+    let probe_ctx = RuntimeProbeContext {
+        lean_bin: tc.lean.as_deref(),
+        bwrap_bin: tc.bwrap.as_deref(),
+        env_map: &tc.env,
+        tools_dir: Some(&tools),
+        host_versions: &host_versions,
+        mode: VerificationMode::Critical,
+        probed_tools: &[],
+    };
+    let single_mod_insp = inspect_and_probe_runtime(&cfg, &probe_ctx);
     assert!(
         !single_mod_insp.report.healthy,
         "single-module test_pkg MUST NOT be reported AeneasCore healthy"
@@ -1359,16 +1359,7 @@ fn frozen_runtime_v1_manifest_verifies_files_index_rejects_tampering_and_stages_
 
     // 2. Unregistered extra file rejected
     fs::write(bundle_dir.join("lib/lean/Unregistered.olean"), b"evil").unwrap();
-    let extra_insp = inspect_and_probe_runtime(
-        &cfg,
-        tc.lean.as_deref(),
-        tc.bwrap.as_deref(),
-        &tc.env,
-        Some(&tools),
-        &host_versions,
-        VerificationMode::Critical,
-        &[],
-    );
+    let extra_insp = inspect_and_probe_runtime(&cfg, &probe_ctx);
     assert!(!extra_insp.report.healthy);
     assert!(extra_insp
         .report
@@ -1385,16 +1376,7 @@ fn frozen_runtime_v1_manifest_verifies_files_index_rejects_tampering_and_stages_
             bundle_dir.join("lib/lean/EscapeLink.olean"),
         )
         .unwrap();
-        let sym_insp = inspect_and_probe_runtime(
-            &cfg,
-            tc.lean.as_deref(),
-            tc.bwrap.as_deref(),
-            &tc.env,
-            Some(&tools),
-            &host_versions,
-            VerificationMode::Critical,
-            &[],
-        );
+        let sym_insp = inspect_and_probe_runtime(&cfg, &probe_ctx);
         assert!(!sym_insp.report.healthy);
         assert!(sym_insp.report.errors.iter().any(|e| e.contains("symlink")));
         fs::remove_file(bundle_dir.join("lib/lean/EscapeLink.olean")).unwrap();
@@ -1406,16 +1388,7 @@ fn frozen_runtime_v1_manifest_verifies_files_index_rejects_tampering_and_stages_
         b"{\"packages\":[1]}\n",
     )
     .unwrap();
-    let tamper_insp = inspect_and_probe_runtime(
-        &cfg,
-        tc.lean.as_deref(),
-        tc.bwrap.as_deref(),
-        &tc.env,
-        Some(&tools),
-        &host_versions,
-        VerificationMode::Critical,
-        &[],
-    );
+    let tamper_insp = inspect_and_probe_runtime(&cfg, &probe_ctx);
     assert!(!tamper_insp.report.healthy);
     assert!(tamper_insp
         .report
@@ -1427,16 +1400,7 @@ fn frozen_runtime_v1_manifest_verifies_files_index_rejects_tampering_and_stages_
     // 5. Pinned manifest_sha256 mismatch rejected
     let mut bad_pin = cfg.clone();
     bad_pin.pinned_manifest_sha256 = Some("0".repeat(64));
-    let pin_fail = inspect_and_probe_runtime(
-        &bad_pin,
-        tc.lean.as_deref(),
-        tc.bwrap.as_deref(),
-        &tc.env,
-        Some(&tools),
-        &host_versions,
-        VerificationMode::Critical,
-        &[],
-    );
+    let pin_fail = inspect_and_probe_runtime(&bad_pin, &probe_ctx);
     assert!(!pin_fail.report.healthy);
     assert!(pin_fail
         .report
@@ -1451,13 +1415,10 @@ fn frozen_runtime_v1_manifest_verifies_files_index_rejects_tampering_and_stages_
     };
     let ver_fail = inspect_and_probe_runtime(
         &cfg,
-        tc.lean.as_deref(),
-        tc.bwrap.as_deref(),
-        &tc.env,
-        Some(&tools),
-        &bad_host,
-        VerificationMode::Critical,
-        &[],
+        &RuntimeProbeContext {
+            host_versions: &bad_host,
+            ..probe_ctx
+        },
     );
     assert!(!ver_fail.report.healthy);
     assert!(ver_fail

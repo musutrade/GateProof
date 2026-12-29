@@ -59,16 +59,18 @@ fn frozen_v1_rejects_path_traversal_in_manifest_and_files_sha256() {
 
     let mut cfg = ResolvedRuntimeConfig::for_profile(RuntimeProfile::AeneasCore);
     cfg.bundle_dir = Some(dir.path().to_path_buf());
-    let insp = inspect_and_probe_runtime(
-        &cfg,
-        None,
-        None,
-        &BTreeMap::new(),
-        None,
-        &HostToolVersions::default(),
-        VerificationMode::Critical,
-        &[],
-    );
+    let empty_env = BTreeMap::new();
+    let default_host = HostToolVersions::default();
+    let probe_ctx = RuntimeProbeContext {
+        lean_bin: None,
+        bwrap_bin: None,
+        env_map: &empty_env,
+        tools_dir: None,
+        host_versions: &default_host,
+        mode: VerificationMode::Critical,
+        probed_tools: &[],
+    };
+    let insp = inspect_and_probe_runtime(&cfg, &probe_ctx);
     assert!(!insp.report.healthy);
     let joined = insp.report.errors.join("\n");
     assert!(joined.contains("unsafe `lib_dir` path"));
@@ -90,16 +92,7 @@ fn frozen_v1_rejects_path_traversal_in_manifest_and_files_sha256() {
         serde_json::to_string_pretty(&manifest_safe).unwrap(),
     )
     .unwrap();
-    let insp2 = inspect_and_probe_runtime(
-        &cfg,
-        None,
-        None,
-        &BTreeMap::new(),
-        None,
-        &HostToolVersions::default(),
-        VerificationMode::Critical,
-        &[],
-    );
+    let insp2 = inspect_and_probe_runtime(&cfg, &probe_ctx);
     assert!(!insp2.report.healthy);
     assert!(insp2
         .report
@@ -252,16 +245,18 @@ fn native_clamp_adapter_pins_enforce_aeneas_core_digests_and_forbid_minimal_or_t
     let mut min_cfg = ResolvedRuntimeConfig::for_profile(RuntimeProfile::MinimalPrelude);
     min_cfg.native_clamp_adapter = true;
     min_cfg.native_clamp_adapter_sha256 = Some(NATIVE_CLAMP_ADAPTER_SHA256.to_string());
-    let min_insp = inspect_and_probe_runtime(
-        &min_cfg,
-        None,
-        None,
-        &BTreeMap::new(),
-        None,
-        &HostToolVersions::default(),
-        VerificationMode::Critical,
-        &[],
-    );
+    let empty_env = BTreeMap::new();
+    let default_host = HostToolVersions::default();
+    let probe_ctx = RuntimeProbeContext {
+        lean_bin: None,
+        bwrap_bin: None,
+        env_map: &empty_env,
+        tools_dir: None,
+        host_versions: &default_host,
+        mode: VerificationMode::Critical,
+        probed_tools: &[],
+    };
+    let min_insp = inspect_and_probe_runtime(&min_cfg, &probe_ctx);
     assert!(!min_insp.report.healthy);
     assert!(!min_insp.report.native_clamp_adapter_enabled);
     assert!(min_insp
@@ -301,16 +296,7 @@ fn native_clamp_adapter_pins_enforce_aeneas_core_digests_and_forbid_minimal_or_t
     rt_cfg.native_clamp_adapter_sha256 = Some("0".repeat(64));
     rt_cfg.pinned_manifest_sha256 = Some("1".repeat(64));
     rt_cfg.pinned_bundle_sha256 = Some("2".repeat(64));
-    let bad_insp = inspect_and_probe_runtime(
-        &rt_cfg,
-        None,
-        None,
-        &BTreeMap::new(),
-        None,
-        &HostToolVersions::default(),
-        VerificationMode::Critical,
-        &[],
-    );
+    let bad_insp = inspect_and_probe_runtime(&rt_cfg, &probe_ctx);
     assert!(!bad_insp.report.healthy);
     assert!(!bad_insp.report.native_clamp_adapter_enabled);
     let joined = bad_insp.report.errors.join("\n");

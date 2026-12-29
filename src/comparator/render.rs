@@ -120,31 +120,45 @@ pub(super) fn evaluate_comparator_output_with_challenge(
         || combined.contains("unpermitted axiom")
         || combined.contains("not found in environment");
     let cmp_ref = inferred_build_ok.then_some(&out);
-    evaluate_comparator_output_with_build(
-        out.clone(),
-        cmp_ref,
-        &combined,
+    evaluate_comparator_output_with_build(ComparatorEvalInput {
+        diagnostic_output: out.clone(),
+        cmp_out: cmp_ref,
+        fresh_lean_output: &combined,
         challenge_output,
-        inferred_build_ok,
+        lean_build_passed: inferred_build_ok,
         contract,
         mode,
         runtime_profile,
         model_lean_sha256,
-    )
+    })
 }
 
-#[allow(clippy::too_many_arguments)]
+pub(super) struct ComparatorEvalInput<'a> {
+    pub(super) diagnostic_output: CommandOutput,
+    pub(super) cmp_out: Option<&'a CommandOutput>,
+    pub(super) fresh_lean_output: &'a str,
+    pub(super) challenge_output: &'a str,
+    pub(super) lean_build_passed: bool,
+    pub(super) contract: &'a ResolvedContract,
+    pub(super) mode: VerificationMode,
+    pub(super) runtime_profile: RuntimeProfile,
+    pub(super) model_lean_sha256: String,
+}
+
 pub(super) fn evaluate_comparator_output_with_build(
-    diagnostic_output: CommandOutput,
-    cmp_out: Option<&CommandOutput>,
-    fresh_lean_output: &str,
-    challenge_output: &str,
-    lean_build_passed: bool,
-    contract: &ResolvedContract,
-    mode: VerificationMode,
-    runtime_profile: RuntimeProfile,
-    model_lean_sha256: String,
+    eval: ComparatorEvalInput<'_>,
 ) -> ComparatorOutcome {
+    let ComparatorEvalInput {
+        diagnostic_output,
+        cmp_out,
+        fresh_lean_output,
+        challenge_output,
+        lean_build_passed,
+        contract,
+        mode,
+        runtime_profile,
+        model_lean_sha256,
+    } = eval;
     // Kernel verdict signals MUST be parsed exclusively from this run's real `lake comparator`
     // output (`cmp_out`), never from cached `Model.lean` compile logs (`diagnostic_output`).
     let (

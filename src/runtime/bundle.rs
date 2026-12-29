@@ -38,16 +38,16 @@ pub(super) fn inspect_minimal_prelude(
         &RuntimeProfile::MinimalPrelude.default_required_modules(),
         &cfg.required_modules,
     );
-    let probe = run_lean_import_and_symbol_probe(
+    let probe = run_lean_import_and_symbol_probe(&LeanProbeRequest {
         lean_bin,
-        None,
+        bwrap_bin: None,
         env_map,
-        None,
-        None,
-        &required_modules,
-        &cfg.required_symbols,
-        Some(DEFAULT_PRELUDE),
-    );
+        runtime_root: None,
+        runtime_lib_rel: None,
+        required_modules: &required_modules,
+        required_symbols: &cfg.required_symbols,
+        extra_prelude: Some(DEFAULT_PRELUDE),
+    });
     merge_probe_into_errors(&probe, &mut errors, &mut diagnostics);
 
     let report = RuntimeProbeReport {
@@ -208,16 +208,16 @@ pub(super) fn inspect_frozen_v1_bundle(
     record_missing_modules(&missing_modules, &mut errors, &mut diagnostics);
 
     let effective_symbols = effective_probe_symbols(cfg);
-    let probe = run_lean_import_and_symbol_probe(
+    let probe = run_lean_import_and_symbol_probe(&LeanProbeRequest {
         lean_bin,
         bwrap_bin,
         env_map,
-        safe_lib_rel.as_ref().map(|_| root),
-        safe_lib_rel.as_ref().map(|_| manifest.lib_dir.as_str()),
-        &effective_modules,
-        &effective_symbols,
-        None,
-    );
+        runtime_root: safe_lib_rel.as_ref().map(|_| root),
+        runtime_lib_rel: safe_lib_rel.as_ref().map(|_| manifest.lib_dir.as_str()),
+        required_modules: &effective_modules,
+        required_symbols: &effective_symbols,
+        extra_prelude: None,
+    });
     merge_probe_into_errors(&probe, &mut errors, &mut diagnostics);
 
     let adapter_enabled = cfg.native_clamp_adapter && adapter_binding_ok;
@@ -572,12 +572,14 @@ pub(super) fn parse_files_sha256_lines(
         validate_index_entry(
             rel,
             hex,
-            index_rel,
-            &lib_prefix,
-            &mut prev_path,
-            &mut map,
-            errors,
-            diagnostics,
+            &mut IndexValidationCtx {
+                index_rel,
+                lib_prefix: &lib_prefix,
+                prev_path: &mut prev_path,
+                map: &mut map,
+                errors,
+                diagnostics,
+            },
         );
     }
     map
@@ -591,17 +593,22 @@ pub(super) fn split_sha256_index_line(line: &str) -> Option<(&str, &str)> {
     Some((hex, rel))
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(super) fn validate_index_entry(
-    rel: &str,
-    hex: &str,
-    index_rel: &str,
-    lib_prefix: &str,
-    prev_path: &mut Option<String>,
-    map: &mut BTreeMap<String, String>,
-    errors: &mut Vec<String>,
-    diagnostics: &mut Vec<StructuredDiagnostic>,
-) {
+pub(super) struct IndexValidationCtx<'a> {
+    pub(super) index_rel: &'a str,
+    pub(super) lib_prefix: &'a str,
+    pub(super) prev_path: &'a mut Option<String>,
+    pub(super) map: &'a mut BTreeMap<String, String>,
+    pub(super) errors: &'a mut Vec<String>,
+    pub(super) diagnostics: &'a mut Vec<StructuredDiagnostic>,
+}
+
+pub(super) fn validate_index_entry(rel: &str, hex: &str, ctx: &mut IndexValidationCtx<'_>) {
+    let index_rel = ctx.index_rel;
+    let lib_prefix = ctx.lib_prefix;
+    let prev_path = &mut *ctx.prev_path;
+    let map = &mut *ctx.map;
+    let errors = &mut *ctx.errors;
+    let diagnostics = &mut *ctx.diagnostics;
     if rel == "runtime-manifest.json" || rel == index_rel {
         push_runtime_error(
             RootCauseCategory::RuntimeBundleIncomplete,

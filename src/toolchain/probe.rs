@@ -269,13 +269,15 @@ pub fn run_doctor_with_inspection(
     };
     let mut inspection = inspect_and_probe_runtime(
         &effective_rt,
-        toolchain.lean.as_deref(),
-        toolchain.bwrap.as_deref(),
-        &toolchain.env,
-        toolchain.tools_dir.as_deref(),
-        &host_versions,
-        mode,
-        &tools,
+        &crate::runtime::RuntimeProbeContext {
+            lean_bin: toolchain.lean.as_deref(),
+            bwrap_bin: toolchain.bwrap.as_deref(),
+            env_map: &toolchain.env,
+            tools_dir: toolchain.tools_dir.as_deref(),
+            host_versions: &host_versions,
+            mode,
+            probed_tools: &tools,
+        },
     );
     apply_toolchain_conflicts(&mut tools, &toolchain.conflicts, &mut inspection);
 

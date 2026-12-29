@@ -33,19 +33,16 @@ pub fn evaluate_obligation_coverage(input: &CoverageEvalInput<'_>) -> CoverageRe
     let mut pending = Vec::new();
     let mut errors = Vec::new();
 
+    let mut accum = EvalAccum {
+        summary: &mut summary,
+        pending: &mut pending,
+        errors: &mut errors,
+    };
+
     for name in &all_names {
         let syn_info = input.syn_fns.get(name);
         let in_llbc = input.llbc_fns.contains_key(name);
-        let record = classify_function(
-            name,
-            syn_info,
-            in_llbc,
-            input,
-            now,
-            &mut summary,
-            &mut pending,
-            &mut errors,
-        );
+        let record = classify_function(name, syn_info, in_llbc, input, now, &mut accum);
         records.push(record);
     }
 
@@ -70,16 +67,30 @@ pub fn evaluate_obligation_coverage(input: &CoverageEvalInput<'_>) -> CoverageRe
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+pub(super) struct EvalAccum<'a> {
+    pub(super) summary: &'a mut CoverageSummary,
+    pub(super) pending: &'a mut Vec<PendingObligation>,
+    pub(super) errors: &'a mut Vec<String>,
+}
+
+pub(super) struct FnCandidateMeta<'a> {
+    pub(super) name: &'a str,
+    pub(super) lean_const: Option<String>,
+    pub(super) source: &'a str,
+    pub(super) file: Option<String>,
+    pub(super) line: Option<usize>,
+    pub(super) col: Option<usize>,
+    pub(super) is_public: Option<bool>,
+    pub(super) cfg_attrs: Vec<String>,
+}
+
 pub(super) fn classify_function(
     name: &str,
     syn_info: Option<&SynFunctionInfo>,
     in_llbc: bool,
     input: &CoverageEvalInput<'_>,
     now: i64,
-    summary: &mut CoverageSummary,
-    pending: &mut Vec<PendingObligation>,
-    errors: &mut Vec<String>,
+    accum: &mut EvalAccum<'_>,
 ) -> FunctionCoverageRecord {
     let source = match (syn_info.is_some(), in_llbc) {
         (true, true) => "both",
@@ -100,62 +111,48 @@ pub(super) fn classify_function(
     let is_public = syn_info.map(|s| s.is_public);
     let cfg_attrs = syn_info.map(|s| s.cfg_attrs.clone()).unwrap_or_default();
 
+    let meta = FnCandidateMeta {
+        name,
+        lean_const,
+        source,
+        file,
+        line,
+        col,
+        is_public,
+        cfg_attrs,
+    };
+
     if source == "syn_only" {
-        return handle_syn_only(
-            name,
-            lean_const,
-            (file, line, col),
-            is_public,
-            cfg_attrs,
-            input.contract,
-            now,
-            summary,
-            pending,
-            errors,
-        );
+        return handle_syn_only(meta, input.contract, now, accum);
     }
     if source == "llbc_only" {
-        summary.llbc_only_functions += 1;
+        accum.summary.llbc_only_functions += 1;
     }
 
     if let Some(waiver) = input.contract.waivers.get(name) {
-        return handle_waived_fn(
-            name,
-            lean_const,
-            source,
-            (file, line, col),
-            is_public,
-            cfg_attrs,
-            waiver,
-            now,
-            summary,
-            pending,
-            errors,
-        );
+        return handle_waived_fn(meta, waiver, now, accum);
     }
 
     if let Some(mapped) = input.contract.obligations.get(name) {
-        return handle_mapped_fn(
-            name,
-            lean_const,
-            source,
-            (file, line, col),
-            is_public,
-            cfg_attrs,
-            mapped,
-            input,
-            summary,
-            pending,
-            errors,
-        );
+        return handle_mapped_fn(meta, mapped, input, accum);
     }
 
-    summary.unmapped_functions += 1;
+    let FnCandidateMeta {
+        name,
+        lean_const,
+        source,
+        file,
+        line,
+        col,
+        is_public,
+        cfg_attrs,
+    } = meta;
+    accum.summary.unmapped_functions += 1;
     let reason = format!(
         "discovered function `{name}` ({source}) has no theorem obligation mapping or approved waiver"
     );
-    errors.push(reason.clone());
-    pending.push(PendingObligation {
+    accum.errors.push(reason.clone());
+    accum.pending.push(PendingObligation {
         function: name.to_string(),
         file: file.clone(),
         line,
@@ -181,21 +178,25 @@ pub(super) fn classify_function(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) fn handle_mapped_fn(
-    name: &str,
-    lean_const: Option<String>,
-    source: &str,
-    loc: (Option<String>, Option<usize>, Option<usize>),
-    is_public: Option<bool>,
-    cfg_attrs: Vec<String>,
+    meta: FnCandidateMeta<'_>,
     mapped: &[String],
     input: &CoverageEvalInput<'_>,
-    summary: &mut CoverageSummary,
-    pending: &mut Vec<PendingObligation>,
-    errors: &mut Vec<String>,
+    accum: &mut EvalAccum<'_>,
 ) -> FunctionCoverageRecord {
-    let (file, line, col) = loc;
+    let FnCandidateMeta {
+        name,
+        lean_const,
+        source,
+        file,
+        line,
+        col,
+        is_public,
+        cfg_attrs,
+    } = meta;
+    let summary = &mut *accum.summary;
+    let pending = &mut *accum.pending;
+    let errors = &mut *accum.errors;
     summary.registered_mapped_functions += 1;
     let all_theorems_ok =
         !mapped.is_empty() && mapped.iter().all(|t| input.proved_theorems.contains(t));
@@ -422,20 +423,25 @@ pub(super) fn any_fn_reaches_target(
     false
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) fn handle_syn_only(
-    name: &str,
-    lean_const: Option<String>,
-    loc: (Option<String>, Option<usize>, Option<usize>),
-    is_public: Option<bool>,
-    cfg_attrs: Vec<String>,
+    meta: FnCandidateMeta<'_>,
     contract: &ResolvedContract,
     now: i64,
-    summary: &mut CoverageSummary,
-    pending: &mut Vec<PendingObligation>,
-    errors: &mut Vec<String>,
+    accum: &mut EvalAccum<'_>,
 ) -> FunctionCoverageRecord {
-    let (file, line, col) = loc;
+    let FnCandidateMeta {
+        name,
+        lean_const,
+        file,
+        line,
+        col,
+        is_public,
+        cfg_attrs,
+        ..
+    } = meta;
+    let summary = &mut *accum.summary;
+    let pending = &mut *accum.pending;
+    let errors = &mut *accum.errors;
     if let Some(waiver) = contract.waivers.get(name) {
         if validate_waiver_runtime(waiver, now).is_none() {
             summary.waived_functions += 1;
@@ -488,21 +494,25 @@ pub(super) fn handle_syn_only(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) fn handle_waived_fn(
-    name: &str,
-    lean_const: Option<String>,
-    source: &str,
-    loc: (Option<String>, Option<usize>, Option<usize>),
-    is_public: Option<bool>,
-    cfg_attrs: Vec<String>,
+    meta: FnCandidateMeta<'_>,
     waiver: &crate::contract::FunctionWaiver,
     now: i64,
-    summary: &mut CoverageSummary,
-    pending: &mut Vec<PendingObligation>,
-    errors: &mut Vec<String>,
+    accum: &mut EvalAccum<'_>,
 ) -> FunctionCoverageRecord {
-    let (file, line, col) = loc;
+    let FnCandidateMeta {
+        name,
+        lean_const,
+        source,
+        file,
+        line,
+        col,
+        is_public,
+        cfg_attrs,
+    } = meta;
+    let summary = &mut *accum.summary;
+    let pending = &mut *accum.pending;
+    let errors = &mut *accum.errors;
     if let Some(err) = validate_waiver_runtime(waiver, now) {
         summary.invalid_waivers += 1;
         errors.push(err.clone());

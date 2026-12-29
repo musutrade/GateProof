@@ -69,18 +69,15 @@ pub fn scan_rust_crate_full_with_cfg(
     let entry_files = resolve_crate_entry_files(crate_root)?;
     let mut all_fns = BTreeMap::new();
     let mut derive_sites = Vec::new();
+    let mut state = SynScanState {
+        crate_root,
+        cfg_filter,
+        out: &mut all_fns,
+        derive_sites: &mut derive_sites,
+    };
     for entry in entry_files {
         let mod_prefix = vec![crate_ident.to_string()];
-        scan_rust_file(
-            crate_root,
-            &entry,
-            true,
-            &mod_prefix,
-            &[],
-            cfg_filter,
-            &mut all_fns,
-            &mut derive_sites,
-        )?;
+        scan_rust_file(&mut state, &entry, true, &mod_prefix, &[])?;
     }
     let filtered_fns = filter_syn_functions(all_fns.clone(), coverage_cfg);
     Ok(SynCrateScan {
@@ -127,23 +124,33 @@ pub(super) struct SynModDirScope<'a> {
     pub(super) inline_child_base: &'a Path,
 }
 
-#[allow(clippy::too_many_arguments)]
+pub(super) struct SynScanState<'a> {
+    pub(super) crate_root: &'a Path,
+    pub(super) cfg_filter: &'a ActiveCfgFilter,
+    pub(super) out: &'a mut BTreeMap<String, SynFunctionInfo>,
+    pub(super) derive_sites: &'a mut Vec<DeriveSite>,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct SynFileLoc<'a> {
+    pub(super) current_file: &'a Path,
+    pub(super) rel_file: &'a str,
+    pub(super) scope: SynModDirScope<'a>,
+}
+
 pub(super) fn scan_rust_file(
-    crate_root: &Path,
+    state: &mut SynScanState<'_>,
     file_path: &Path,
     is_mod_rs: bool,
     mod_prefix: &[String],
     inherited_cfgs: &[String],
-    cfg_filter: &ActiveCfgFilter,
-    out: &mut BTreeMap<String, SynFunctionInfo>,
-    derive_sites: &mut Vec<DeriveSite>,
 ) -> Result<()> {
     let src = fs::read_to_string(file_path)
         .with_context(|| format!("failed to read Rust source {}", file_path.display()))?;
     let parsed = syn::parse_file(&src)
         .with_context(|| format!("syn failed to parse Rust source {}", file_path.display()))?;
     let rel_file = file_path
-        .strip_prefix(crate_root)
+        .strip_prefix(state.crate_root)
         .unwrap_or(file_path)
         .to_string_lossy()
         .replace('\\', "/");
@@ -156,88 +163,71 @@ pub(super) fn scan_rust_file(
             None => attr_base.to_path_buf(),
         }
     };
-    let scope = SynModDirScope {
-        attr_base,
-        inline_child_base: &inline_child_base,
+    let loc = SynFileLoc {
+        current_file: file_path,
+        rel_file: &rel_file,
+        scope: SynModDirScope {
+            attr_base,
+            inline_child_base: &inline_child_base,
+        },
     };
 
-    scan_items(
-        crate_root,
-        file_path,
-        &rel_file,
-        scope,
-        &parsed.items,
-        mod_prefix,
-        inherited_cfgs,
-        cfg_filter,
-        out,
-        derive_sites,
-    )
+    scan_items(state, loc, &parsed.items, mod_prefix, inherited_cfgs)
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) fn scan_items(
-    crate_root: &Path,
-    current_file: &Path,
-    rel_file: &str,
-    scope: SynModDirScope<'_>,
+    state: &mut SynScanState<'_>,
+    loc: SynFileLoc<'_>,
     items: &[Item],
     mod_prefix: &[String],
     inherited_cfgs: &[String],
-    cfg_filter: &ActiveCfgFilter,
-    out: &mut BTreeMap<String, SynFunctionInfo>,
-    derive_sites: &mut Vec<DeriveSite>,
 ) -> Result<()> {
     for item in items {
         match item {
             Item::Fn(func) => {
-                record_free_fn(func, rel_file, mod_prefix, inherited_cfgs, cfg_filter, out)?;
+                record_free_fn(
+                    func,
+                    loc.rel_file,
+                    mod_prefix,
+                    inherited_cfgs,
+                    state.cfg_filter,
+                    state.out,
+                )?;
             }
             Item::Impl(item_impl) => {
                 record_impl_fns(
                     item_impl,
-                    rel_file,
+                    loc.rel_file,
                     mod_prefix,
                     inherited_cfgs,
-                    cfg_filter,
-                    out,
+                    state.cfg_filter,
+                    state.out,
                 )?;
             }
             Item::Struct(s) => {
-                if !is_excluded_by_active_cfg(&s.attrs, cfg_filter) {
+                if !is_excluded_by_active_cfg(&s.attrs, state.cfg_filter) {
                     collect_derive_sites(
                         &s.attrs,
-                        rel_file,
+                        loc.rel_file,
                         mod_prefix,
                         &ident_unraw(&s.ident),
-                        derive_sites,
+                        state.derive_sites,
                     );
                 }
             }
             Item::Enum(e) => {
-                if !is_excluded_by_active_cfg(&e.attrs, cfg_filter) {
+                if !is_excluded_by_active_cfg(&e.attrs, state.cfg_filter) {
                     collect_derive_sites(
                         &e.attrs,
-                        rel_file,
+                        loc.rel_file,
                         mod_prefix,
                         &ident_unraw(&e.ident),
-                        derive_sites,
+                        state.derive_sites,
                     );
                 }
             }
             Item::Mod(item_mod) => {
-                scan_mod_item(
-                    crate_root,
-                    current_file,
-                    rel_file,
-                    scope,
-                    item_mod,
-                    mod_prefix,
-                    inherited_cfgs,
-                    cfg_filter,
-                    out,
-                    derive_sites,
-                )?;
+                scan_mod_item(state, loc, item_mod, mod_prefix, inherited_cfgs)?;
             }
             _ => {}
         }
@@ -505,20 +495,14 @@ pub(super) fn format_syn_type_path(tp: &syn::TypePath) -> String {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) fn scan_mod_item(
-    crate_root: &Path,
-    current_file: &Path,
-    rel_file: &str,
-    scope: SynModDirScope<'_>,
+    state: &mut SynScanState<'_>,
+    loc: SynFileLoc<'_>,
     item_mod: &ItemMod,
     mod_prefix: &[String],
     inherited_cfgs: &[String],
-    cfg_filter: &ActiveCfgFilter,
-    out: &mut BTreeMap<String, SynFunctionInfo>,
-    derive_sites: &mut Vec<DeriveSite>,
 ) -> Result<()> {
-    if is_excluded_by_active_cfg(&item_mod.attrs, cfg_filter) {
+    if is_excluded_by_active_cfg(&item_mod.attrs, state.cfg_filter) {
         return Ok(());
     }
     let mod_name = ident_unraw(&item_mod.ident);
@@ -527,47 +511,41 @@ pub(super) fn scan_mod_item(
     let next_cfgs = merge_cfgs(inherited_cfgs, &item_mod.attrs);
 
     if let Some((_, inline_items)) = &item_mod.content {
-        let next_dir = match extract_active_path_attr(&item_mod.attrs, cfg_filter, &mod_name)? {
-            Some(custom_rel) => {
-                resolve_custom_mod_dir(crate_root, scope.attr_base, &mod_name, &custom_rel)?
-            }
-            None => scope.inline_child_base.join(&mod_name),
+        let next_dir = match extract_active_path_attr(&item_mod.attrs, state.cfg_filter, &mod_name)?
+        {
+            Some(custom_rel) => resolve_custom_mod_dir(
+                state.crate_root,
+                loc.scope.attr_base,
+                &mod_name,
+                &custom_rel,
+            )?,
+            None => loc.scope.inline_child_base.join(&mod_name),
         };
-        let child_scope = SynModDirScope {
-            attr_base: &next_dir,
-            inline_child_base: &next_dir,
+        let child_loc = SynFileLoc {
+            current_file: loc.current_file,
+            rel_file: loc.rel_file,
+            scope: SynModDirScope {
+                attr_base: &next_dir,
+                inline_child_base: &next_dir,
+            },
         };
-        return scan_items(
-            crate_root,
-            current_file,
-            rel_file,
-            child_scope,
-            inline_items,
-            &next_prefix,
-            &next_cfgs,
-            cfg_filter,
-            out,
-            derive_sites,
-        );
+        return scan_items(state, child_loc, inline_items, &next_prefix, &next_cfgs);
     }
 
     let (child_file, child_is_mod_rs) = resolve_submodule_file(
-        crate_root,
-        current_file,
-        scope,
+        state.crate_root,
+        loc.current_file,
+        loc.scope,
         &mod_name,
         &item_mod.attrs,
-        cfg_filter,
+        state.cfg_filter,
     )?;
     scan_rust_file(
-        crate_root,
+        state,
         &child_file,
         child_is_mod_rs,
         &next_prefix,
         &next_cfgs,
-        cfg_filter,
-        out,
-        derive_sites,
     )
 }
 
