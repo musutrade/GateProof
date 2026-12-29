@@ -13,7 +13,8 @@ use crate::diagnostics::{
     StructuredDiagnostic,
 };
 use crate::extract::assemble_model_lean_with_adapter;
-use crate::process::{run_with_timeout, CommandOutput};
+use crate::incremental::{IncrementalPlan, ModuleCompileTiming, SixStageTimings};
+use crate::process::{run_with_timeout_and_marker, CommandOutput};
 use crate::runtime::{
     lean_sysroot_from_bin, run_in_readonly_runtime_sandbox, sha256_bytes, RuntimeBundleInspection,
     RuntimeProfile, SandboxSpec,
@@ -87,6 +88,8 @@ pub struct ComparatorOutcome {
     pub submodule_layout: Option<LeanSubmoduleLayout>,
     pub solution_compile_output: String,
     pub solution_sources: Vec<(String, String)>,
+    pub stage_timings: SixStageTimings,
+    pub incremental_plan: Option<IncrementalPlan>,
 }
 
 #[derive(Debug, Clone)]
@@ -334,13 +337,20 @@ fn execute_lake_comparator_step(
         "--solution-from-export".to_string(),
         "solution.export".to_string(),
     ];
-    let cmp_out = run_with_timeout(
+    let cmp_started = std::time::Instant::now();
+    let (cmp_out, nanoda_marker_ms) = run_with_timeout_and_marker(
         lake,
         &cmp_args,
         Some(judge_dir),
         &input.toolchain.env,
         input.contract.lean_timeout_secs,
+        "Running nanoda kernel",
     )?;
+    let cmp_total_ms = cmp_started.elapsed().as_millis() as u64;
+    let model_olean_ms = build.model_olean_ms;
+    let solution_modules_ms = build.solution_modules_ms;
+    let module_timings = build.module_timings;
+    let incremental_plan = build.incremental_plan;
     let diagnostic_output = merge_command_outputs(build.output, cmp_out.clone());
     let mut outcome = evaluate_comparator_output_with_build(ComparatorEvalInput {
         diagnostic_output,
@@ -357,6 +367,15 @@ fn execute_lake_comparator_step(
     outcome.submodule_layout = prepared.submodules.as_ref().map(|s| s.layout.clone());
     outcome.solution_compile_output = build.solution_compile_output;
     outcome.solution_sources = prepared.solution_sources.clone();
+    outcome.incremental_plan = incremental_plan;
+    outcome.stage_timings = build_comparator_stage_timings(
+        model_olean_ms,
+        solution_modules_ms,
+        module_timings,
+        Some(cmp_total_ms),
+        nanoda_marker_ms,
+        outcome.report.nanoda_kernel_ran,
+    );
     Ok(outcome)
 }
 
@@ -398,6 +417,10 @@ fn evaluate_failed_sandbox_build(
     build: SandboxBuildOutput,
     prepared: &PreparedJudgeSources,
 ) -> ComparatorOutcome {
+    let model_olean_ms = build.model_olean_ms;
+    let solution_modules_ms = build.solution_modules_ms;
+    let module_timings = build.module_timings;
+    let incremental_plan = build.incremental_plan;
     let mut outcome = evaluate_comparator_output_with_build(ComparatorEvalInput {
         diagnostic_output: build.output,
         cmp_out: None,
@@ -413,6 +436,15 @@ fn evaluate_failed_sandbox_build(
     outcome.submodule_layout = prepared.submodules.as_ref().map(|s| s.layout.clone());
     outcome.solution_compile_output = build.solution_compile_output;
     outcome.solution_sources = prepared.solution_sources.clone();
+    outcome.incremental_plan = incremental_plan;
+    outcome.stage_timings = build_comparator_stage_timings(
+        model_olean_ms,
+        solution_modules_ms,
+        module_timings,
+        None,
+        None,
+        false,
+    );
     outcome
 }
 
@@ -421,6 +453,15 @@ fn evaluate_failed_sandbox_build(
 /// mounted strictly read-only (`--ro-bind`), then judge the exports with `lake comparator`
 /// (Lean default kernel + `nanoda_bin` in `critical` mode).
 pub fn run_lake_comparator(input: &ComparatorInput<'_>) -> Result<ComparatorOutcome> {
+    run_lake_comparator_incremental(input, None)
+}
+
+/// Like `run_lake_comparator`, with optional dependency-driven incremental `Solution.*`
+/// sub-module `.olean` reuse and fail-closed fallback to clean full-group compilation.
+pub fn run_lake_comparator_incremental(
+    input: &ComparatorInput<'_>,
+    incremental: Option<&IncrementalComparatorContext<'_>>,
+) -> Result<ComparatorOutcome> {
     let tools = resolve_comparator_tools(input.toolchain)?;
     let prepared = match prepare_judge_sources(input)? {
         Ok(sources) => sources,
@@ -452,6 +493,8 @@ pub fn run_lake_comparator(input: &ComparatorInput<'_>) -> Result<ComparatorOutc
         model_lean_sha256: &prepared.model_lean_sha256,
         model_cache: input.model_cache.as_ref(),
         submodule_layout: prepared.submodules.as_ref().map(|s| &s.layout),
+        solution_sources: &prepared.solution_sources,
+        incremental,
     })?;
     if let Some(cache_err) = build.cache_integrity_error {
         return Ok(cache_corruption_outcome(
@@ -476,6 +519,10 @@ struct SandboxBuildOutput {
     solution_compile_output: String,
     model_cache_report: CacheLayerReport,
     cache_integrity_error: Option<CacheIntegrityError>,
+    model_olean_ms: Option<u64>,
+    solution_modules_ms: Option<u64>,
+    module_timings: Vec<ModuleCompileTiming>,
+    incremental_plan: Option<IncrementalPlan>,
 }
 
 fn collect_user_compat_injection_diags(
@@ -537,6 +584,8 @@ struct SandboxCompileRequest<'a> {
     model_lean_sha256: &'a str,
     model_cache: Option<&'a ModelCacheContext<'a>>,
     submodule_layout: Option<&'a LeanSubmoduleLayout>,
+    solution_sources: &'a [(String, String)],
+    incremental: Option<&'a IncrementalComparatorContext<'a>>,
 }
 
 #[derive(Default)]
@@ -546,6 +595,10 @@ struct SandboxLogAccumulator {
     fresh_lean_output: String,
     challenge_output: String,
     solution_compile_output: String,
+    model_olean_ms: Option<u64>,
+    solution_modules_ms: Option<u64>,
+    module_timings: Vec<ModuleCompileTiming>,
+    incremental_plan: Option<IncrementalPlan>,
 }
 
 impl SandboxLogAccumulator {
@@ -570,12 +623,17 @@ impl SandboxLogAccumulator {
             solution_compile_output: self.solution_compile_output,
             model_cache_report,
             cache_integrity_error,
+            model_olean_ms: self.model_olean_ms,
+            solution_modules_ms: self.solution_modules_ms,
+            module_timings: self.module_timings,
+            incremental_plan: self.incremental_plan,
         }
     }
 }
 
 fn compile_and_export_in_sandbox(req: SandboxCompileRequest<'_>) -> Result<SandboxBuildOutput> {
     let mut logs = SandboxLogAccumulator::default();
+    let model_started = std::time::Instant::now();
     let model_step = compile_or_restore_model(
         req.sandbox,
         req.lean,
@@ -584,6 +642,7 @@ fn compile_and_export_in_sandbox(req: SandboxCompileRequest<'_>) -> Result<Sandb
         req.model_lean_sha256,
         req.model_cache,
     )?;
+    logs.model_olean_ms = Some(model_started.elapsed().as_millis() as u64);
     if let Some(cache_err) = model_step.cache_integrity_error {
         logs.stderr = cache_err.to_string();
         return Ok(logs.into_build_output(
@@ -606,9 +665,11 @@ fn compile_and_export_in_sandbox(req: SandboxCompileRequest<'_>) -> Result<Sandb
         ));
     }
 
-    if let Some(failed) =
-        compile_challenge_and_solution(req.sandbox, req.lean, req.submodule_layout, &mut logs)?
-    {
+    let sol_res = compile_challenge_and_solution_incremental(&req, &mut logs)?;
+    logs.solution_modules_ms = Some(sol_res.solution_modules_ms);
+    logs.module_timings = sol_res.module_timings;
+    logs.incremental_plan = sol_res.plan;
+    if let Some(failed) = sol_res.failed {
         return Ok(logs.into_build_output(
             false,
             failed.exit_code,
@@ -638,29 +699,37 @@ fn compile_and_export_in_sandbox(req: SandboxCompileRequest<'_>) -> Result<Sandb
     Ok(logs.into_build_output(true, 0, false, model_cache_report, None))
 }
 
-fn build_challenge_and_solution_targets(
-    submodule_layout: Option<&LeanSubmoduleLayout>,
-) -> Vec<(String, String, bool)> {
-    let mut targets: Vec<(String, String, bool)> = vec![(
-        "Challenge.lean".to_string(),
-        "/tmp/gp-work/out/Challenge.olean".to_string(),
-        true,
-    )];
-    if let Some(layout) = submodule_layout {
-        for unit in &layout.modules {
-            targets.push((
-                unit.source_rel_path.clone(),
-                format!("/tmp/gp-work/{}", unit.olean_rel_path),
-                false,
-            ));
+fn build_comparator_stage_timings(
+    model_olean_ms: Option<u64>,
+    solution_modules_ms: Option<u64>,
+    module_timings: Vec<ModuleCompileTiming>,
+    comparator_total_ms: Option<u64>,
+    nanoda_marker_ms: Option<u64>,
+    nanoda_ran: bool,
+) -> SixStageTimings {
+    let (comparator_ms, nanoda_ms) = match (comparator_total_ms, nanoda_ran, nanoda_marker_ms) {
+        (Some(total), true, Some(mark)) => {
+            let cmp = mark.min(total);
+            (Some(cmp), Some(total.saturating_sub(cmp)))
         }
+        (Some(total), true, None) => (Some(total), Some(0)),
+        (total, false, _) => (total, None),
+        (None, true, _) => (None, Some(0)),
+    };
+    SixStageTimings {
+        charon_ms: None,
+        aeneas_ms: None,
+        extract_combined_ms: None,
+        model_olean_ms,
+        solution_modules_ms,
+        comparator_ms,
+        nanoda_ms,
+        total_ms: model_olean_ms
+            .unwrap_or(0)
+            .saturating_add(solution_modules_ms.unwrap_or(0))
+            .saturating_add(comparator_total_ms.unwrap_or(0)),
+        module_timings,
     }
-    targets.push((
-        "Solution.lean".to_string(),
-        "/tmp/gp-work/out/Solution.olean".to_string(),
-        false,
-    ));
-    targets
 }
 
 fn record_compile_chunk(is_challenge: bool, out: &CommandOutput, logs: &mut SandboxLogAccumulator) {
@@ -676,29 +745,6 @@ fn record_compile_chunk(is_challenge: bool, out: &CommandOutput, logs: &mut Sand
         append_line(&mut logs.fresh_lean_output, &fresh_chunk);
     }
     append_output(&mut logs.stdout, &mut logs.stderr, out);
-}
-
-fn compile_challenge_and_solution(
-    sandbox: &SandboxSpec<'_>,
-    lean: &Path,
-    submodule_layout: Option<&LeanSubmoduleLayout>,
-    logs: &mut SandboxLogAccumulator,
-) -> Result<Option<CommandOutput>> {
-    for (src, olean, is_challenge) in build_challenge_and_solution_targets(submodule_layout) {
-        let args = vec![
-            "-R".to_string(),
-            ".".to_string(),
-            "-o".to_string(),
-            olean,
-            src,
-        ];
-        let out = run_in_readonly_runtime_sandbox(sandbox, lean, &args, None)?;
-        record_compile_chunk(is_challenge, &out, logs);
-        if out.timed_out || out.exit_code != 0 {
-            return Ok(Some(out));
-        }
-    }
-    Ok(None)
 }
 
 fn export_judge_modules(
@@ -729,6 +775,9 @@ fn export_judge_modules(
 
 mod compile;
 use compile::*;
+mod incremental_compile;
+pub use incremental_compile::IncrementalComparatorContext;
+use incremental_compile::*;
 mod render;
 pub use render::*;
 

@@ -264,6 +264,8 @@ pub(super) fn cache_corruption_outcome(
         submodule_layout: None,
         solution_compile_output: String::new(),
         solution_sources: Vec::new(),
+        stage_timings: SixStageTimings::default(),
+        incremental_plan: None,
     }
 }
 
@@ -370,6 +372,8 @@ pub(super) fn static_rejection_outcome(
         submodule_layout: None,
         solution_compile_output: String::new(),
         solution_sources: Vec::new(),
+        stage_timings: SixStageTimings::default(),
+        incremental_plan: None,
     }
 }
 

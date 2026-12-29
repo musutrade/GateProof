@@ -1,3 +1,5 @@
+#![cfg(test)]
+
 use super::*;
 use std::os::unix::fs::symlink;
 use tempfile::TempDir;

@@ -1,3 +1,5 @@
+#![cfg(test)]
+
 use super::*;
 use crate::cli::VerificationMode;
 use crate::comparator::ComparatorReport;

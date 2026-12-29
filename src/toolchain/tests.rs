@@ -1,3 +1,5 @@
+#![cfg(test)]
+
 use super::*;
 use crate::cli::{DoctorArgs, OutputFormat, ToolchainArgs, VerificationMode};
 use crate::runtime::{ResolvedRuntimeConfig, RuntimeProfile, TOOL_LOCK_SCHEMA};

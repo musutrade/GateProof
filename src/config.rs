@@ -109,6 +109,7 @@ pub struct ResolvedVerifyConfig {
     pub baseline_contract: Option<ResolvedContract>,
     pub require_baseline: bool,
     pub candidate_config_error: Option<String>,
+    pub incremental: bool,
 }
 
 fn default_version() -> u32 {
@@ -242,6 +243,7 @@ fn build_config_from_contract(
         baseline_contract,
         require_baseline: args.require_baseline,
         candidate_config_error: None,
+        incremental: args.incremental,
     })
 }
 
@@ -314,6 +316,7 @@ fn build_lightweight_config(
         baseline_contract,
         require_baseline: args.require_baseline,
         candidate_config_error: None,
+        incremental: args.incremental,
     })
 }
 
@@ -357,6 +360,7 @@ fn missing_candidate_for_baseline(
         baseline_contract,
         require_baseline: args.require_baseline,
         candidate_config_error: Some(reason),
+        incremental: args.incremental,
     }
 }
 
@@ -546,6 +550,7 @@ mod tests {
             extract_defs: Vec::new(),
             hax_timeout_secs: None,
             lean_timeout_secs: None,
+            incremental: false,
         }
     }
 
