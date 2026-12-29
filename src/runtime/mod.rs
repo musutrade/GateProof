@@ -210,9 +210,6 @@ struct FrozenToolPin {
 
 #[derive(Debug, Clone, Deserialize)]
 struct FrozenPackagePin {
-    #[allow(dead_code)]
-    #[serde(default)]
-    url: Option<String>,
     #[serde(default)]
     rev: Option<String>,
     #[serde(default)]

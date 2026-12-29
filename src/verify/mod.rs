@@ -155,6 +155,58 @@ struct VerifyContext<'a> {
     started: Instant,
 }
 
+struct LoadedVerifyInputs {
+    prelude_text: String,
+    helper_texts: Vec<String>,
+    spec_texts: Vec<String>,
+    inputs: InputDigests,
+}
+
+fn load_verify_inputs(
+    cfg: &ResolvedVerifyConfig,
+    doctor: &DoctorReport,
+    runtime: &RuntimeProbeReport,
+) -> Result<LoadedVerifyInputs> {
+    let (prelude_text, prelude_source, prelude_sha) = load_prelude(cfg)?;
+    let (helper_texts, helpers_sha) = load_text_files(&cfg.helpers, &cfg.base_dir, "helper")?;
+    let (spec_texts, specs_sha) = load_text_files(&cfg.specs, &cfg.base_dir, "spec")?;
+    let inputs = build_initial_inputs(
+        cfg,
+        doctor,
+        runtime,
+        prelude_source,
+        prelude_sha,
+        helpers_sha,
+        specs_sha,
+    );
+    Ok(LoadedVerifyInputs {
+        prelude_text,
+        helper_texts,
+        spec_texts,
+        inputs,
+    })
+}
+
+fn dispatch_verify_mode(
+    ctx: VerifyContext<'_>,
+    loaded: &LoadedVerifyInputs,
+) -> Result<VerifyReport> {
+    if ctx.cfg.mode.is_strict_or_higher() {
+        let contract = ctx
+            .cfg
+            .contract
+            .as_ref()
+            .context("strict/critical mode requires a resolved formal contract")?;
+        return run_strict_or_critical(ctx, contract, &loaded.prelude_text, &loaded.spec_texts);
+    }
+    run_lightweight(
+        ctx,
+        &loaded.prelude_text,
+        &loaded.helper_texts,
+        &loaded.spec_texts,
+    )
+}
+
 pub fn run_verify(args: &VerifyArgs, toolchain_args: &ToolchainArgs) -> Result<VerifyReport> {
     let started = Instant::now();
     let cwd = env::current_dir().context("resolve current directory")?;
@@ -167,96 +219,133 @@ pub fn run_verify(args: &VerifyArgs, toolchain_args: &ToolchainArgs) -> Result<V
     let toolchain = discover_toolchain(toolchain_args);
     let (doctor, runtime_inspection) =
         run_doctor_with_inspection(&toolchain, effective_doctor_mode, &cfg.runtime);
-
     let initial_cache_report = toolchain
         .cache_dir
         .as_deref()
         .map(CacheReport::enabled)
         .unwrap_or_else(CacheReport::disabled);
-
     let baseline_audit = evaluate_baseline_policy(&cfg);
-    if let Some(ref audit) = baseline_audit {
+
+    let state = match check_early_policy_failures(EarlyPolicyState {
+        cfg: &cfg,
+        doctor,
+        runtime_inspection,
+        baseline_audit,
+        cache_report: initial_cache_report,
+        started,
+    }) {
+        Ok(state) => state,
+        Err(report) => return Ok(*report),
+    };
+
+    let mut loaded = load_verify_inputs(&cfg, &state.doctor, &state.runtime_inspection.report)?;
+    if !state.doctor.healthy {
+        if loaded.inputs.manifest_sha256.is_empty() {
+            loaded.inputs.manifest_sha256 = safe_manifest_sha256(&cfg.manifest).unwrap_or_default();
+        }
+        return Ok(failed_preflight_report(
+            &cfg,
+            loaded.inputs,
+            state.cache_report,
+            state.doctor,
+            state.runtime_inspection.report,
+            state.baseline_audit,
+            started,
+        ));
+    }
+
+    let ctx = VerifyContext {
+        cfg: &cfg,
+        toolchain: &toolchain,
+        doctor: state.doctor,
+        runtime_inspection: state.runtime_inspection,
+        baseline_audit: state.baseline_audit,
+        inputs: loaded.inputs.clone(),
+        raw_cache_dir: None,
+        cache_root: None,
+        cache_report: state.cache_report,
+        started,
+    };
+    let ctx = match precheck_initial_cache_for_ctx(ctx) {
+        Ok(ctx) => ctx,
+        Err(report) => return Ok(*report),
+    };
+
+    dispatch_verify_mode(ctx, &loaded)
+}
+
+struct EarlyPolicyState<'a> {
+    cfg: &'a ResolvedVerifyConfig,
+    doctor: DoctorReport,
+    runtime_inspection: RuntimeBundleInspection,
+    baseline_audit: Option<BaselineAudit>,
+    cache_report: CacheReport,
+    started: Instant,
+}
+
+fn check_early_policy_failures(
+    state: EarlyPolicyState<'_>,
+) -> std::result::Result<EarlyPolicyState<'_>, Box<VerifyReport>> {
+    if let Some(ref audit) = state.baseline_audit {
         if !audit.passed {
-            let inputs = safe_input_digests(&cfg, &doctor, &runtime_inspection.report);
-            return Ok(build_baseline_failure_report(
-                &cfg,
+            let inputs =
+                safe_input_digests(state.cfg, &state.doctor, &state.runtime_inspection.report);
+            return Err(Box::new(build_baseline_failure_report(
+                state.cfg,
                 inputs,
-                initial_cache_report,
-                doctor,
-                runtime_inspection.report,
+                state.cache_report,
+                state.doctor,
+                state.runtime_inspection.report,
                 audit.clone(),
-                started,
-            ));
+                state.started,
+            )));
         }
     }
 
-    if let Some(ref cfg_err) = cfg.candidate_config_error {
-        let inputs = safe_input_digests(&cfg, &doctor, &runtime_inspection.report);
+    if let Some(ref cfg_err) = state.cfg.candidate_config_error {
+        let inputs = safe_input_digests(state.cfg, &state.doctor, &state.runtime_inspection.report);
         let diag = simple_diag(
             DiagnosticStage::Baseline,
             RootCauseCategory::BaselineViolation,
             cfg_err.clone(),
         );
-        return Ok(build_early_failure(EarlyFailureInput {
-            cfg: &cfg,
-            crate_name: cfg.package.as_deref().unwrap_or("unknown"),
+        return Err(Box::new(build_early_failure(EarlyFailureInput {
+            cfg: state.cfg,
+            crate_name: state.cfg.package.as_deref().unwrap_or("unknown"),
             inputs,
-            cache: initial_cache_report,
-            doctor,
-            runtime: runtime_inspection.report,
-            baseline_audit,
+            cache: state.cache_report,
+            doctor: state.doctor,
+            runtime: state.runtime_inspection.report,
+            baseline_audit: state.baseline_audit,
             required_count: 0,
             errors: vec![cfg_err.clone()],
             structured: vec![diag],
             diagnostics: cfg_err.clone(),
-            started,
-        }));
+            started: state.started,
+        })));
     }
 
-    let (prelude_text, prelude_source, prelude_sha) = load_prelude(&cfg)?;
-    let (helper_texts, helpers_sha) = load_text_files(&cfg.helpers, &cfg.base_dir, "helper")?;
-    let (spec_texts, specs_sha) = load_text_files(&cfg.specs, &cfg.base_dir, "spec")?;
-    let inputs = build_initial_inputs(
-        &cfg,
-        &doctor,
-        &runtime_inspection.report,
-        prelude_source,
-        prelude_sha,
-        helpers_sha,
-        specs_sha,
-    );
+    Ok(state)
+}
 
-    if !doctor.healthy {
-        let mut inputs = inputs;
-        if inputs.manifest_sha256.is_empty() {
-            inputs.manifest_sha256 = safe_manifest_sha256(&cfg.manifest).unwrap_or_default();
-        }
-        return Ok(failed_preflight_report(
-            &cfg,
-            inputs,
-            initial_cache_report,
-            doctor,
-            runtime_inspection.report,
-            baseline_audit,
-            started,
-        ));
-    }
-
+fn precheck_initial_cache_for_ctx(
+    mut ctx: VerifyContext<'_>,
+) -> std::result::Result<VerifyContext<'_>, Box<VerifyReport>> {
     // Pre-check cache root path integrity & protected runtime bundle overlap with ZERO mkdir
     // (applies under BOTH `aeneas_core` and `minimal_prelude` whenever any runtime bundle path is
     // configured via CLI `--runtime-bundle` or contract config). Actual `mkdir` is deferred until
     // after workspace closure resolution so workspace/target/member overlaps also fail before mkdir.
     let protected_runtime_roots =
-        collect_protected_runtime_roots(&cfg, &toolchain, &runtime_inspection);
+        collect_protected_runtime_roots(ctx.cfg, ctx.toolchain, &ctx.runtime_inspection);
     let rt_forbidden: Vec<(&str, &Path)> = protected_runtime_roots
         .iter()
         .map(|p| ("configured runtime bundle", p.as_path()))
         .collect();
-    let (raw_cache_dir, mut cache_report) = match &toolchain.cache_dir {
+    let (raw_cache_dir, mut cache_report) = match &ctx.toolchain.cache_dir {
         Some(raw_dir) => {
             if let Err(cache_err) = precheck_cache_root_no_mkdir_with_forbidden(
                 raw_dir,
-                runtime_inspection.bundle_root.as_deref(),
+                ctx.runtime_inspection.bundle_root.as_deref(),
                 &rt_forbidden,
             ) {
                 let mut bad_cache = CacheReport::enabled(raw_dir);
@@ -267,53 +356,33 @@ pub fn run_verify(args: &VerifyArgs, toolchain_args: &ToolchainArgs) -> Result<V
                     RootCauseCategory::CacheIntegrityError,
                     msg.clone(),
                 );
-                return Ok(build_early_failure(EarlyFailureInput {
-                    cfg: &cfg,
-                    crate_name: cfg.package.as_deref().unwrap_or("unknown"),
-                    inputs,
+                return Err(Box::new(build_early_failure(EarlyFailureInput {
+                    cfg: ctx.cfg,
+                    crate_name: ctx.cfg.package.as_deref().unwrap_or("unknown"),
+                    inputs: ctx.inputs,
                     cache: bad_cache,
-                    doctor,
-                    runtime: runtime_inspection.report,
-                    baseline_audit,
-                    required_count: cfg.required_theorems.len(),
+                    doctor: ctx.doctor,
+                    runtime: ctx.runtime_inspection.report,
+                    baseline_audit: ctx.baseline_audit,
+                    required_count: ctx.cfg.required_theorems.len(),
                     errors: vec![msg.clone()],
                     structured: vec![diag],
                     diagnostics: msg,
-                    started,
-                }));
+                    started: ctx.started,
+                })));
             }
             (Some(raw_dir.clone()), CacheReport::enabled(raw_dir))
         }
         None => (None, CacheReport::disabled()),
     };
-    if cfg.mode == VerificationMode::Lightweight && cache_report.enabled {
+    if ctx.cfg.mode == VerificationMode::Lightweight && cache_report.enabled {
         cache_report.model = CacheLayerReport::not_applicable(
             "lightweight mode compiles combined Verify.lean without Model.olean",
         );
     }
-
-    let ctx = VerifyContext {
-        cfg: &cfg,
-        toolchain: &toolchain,
-        doctor,
-        runtime_inspection,
-        baseline_audit,
-        inputs,
-        raw_cache_dir,
-        cache_root: None,
-        cache_report,
-        started,
-    };
-
-    if cfg.mode.is_strict_or_higher() {
-        let contract = cfg
-            .contract
-            .as_ref()
-            .context("strict/critical mode requires a resolved formal contract")?;
-        return run_strict_or_critical(ctx, contract, &prelude_text, &spec_texts);
-    }
-
-    run_lightweight(ctx, &prelude_text, &helper_texts, &spec_texts)
+    ctx.raw_cache_dir = raw_cache_dir;
+    ctx.cache_report = cache_report;
+    Ok(ctx)
 }
 
 fn build_initial_inputs(
@@ -405,67 +474,20 @@ fn evaluate_baseline_policy(cfg: &ResolvedVerifyConfig) -> Option<BaselineAudit>
 }
 
 fn run_strict_or_critical(
-    mut ctx: VerifyContext<'_>,
+    ctx: VerifyContext<'_>,
     contract: &ResolvedContract,
     prelude_text: &str,
     spec_texts: &[String],
 ) -> Result<VerifyReport> {
-    let isolated = match prepare_isolated_crate_for_config(ctx.cfg, ctx.toolchain) {
-        Ok(iso) => iso,
-        Err(ws_err) => {
-            return Ok(build_workspace_prep_failure_report(
-                ctx,
-                ws_err,
-                contract.theorems.len(),
-                contract.coverage.enabled,
-            ));
-        }
+    let (mut ctx, isolated) = match prepare_strict_workspace_and_cache(ctx, contract, spec_texts) {
+        Ok(ready) => ready,
+        Err(report) => return Ok(*report),
     };
-    attach_workspace_inputs(&mut ctx.inputs, &isolated);
     let crate_name = isolated.crate_name.clone();
     let crate_ns = isolated.crate_ident.clone();
 
-    if let Err(cache_err) = finalize_cache_root_after_workspace(&mut ctx, &isolated) {
-        return Ok(build_extract_cache_failure_report(
-            ctx,
-            &crate_name,
-            cache_err,
-            contract.theorems.len(),
-            contract.coverage.enabled,
-        ));
-    }
-
-    if let Some(starter_err) = check_starter_forbidden(spec_texts) {
-        let diag = simple_diag(
-            DiagnosticStage::Baseline,
-            RootCauseCategory::ForbiddenConstruct,
-            starter_err.clone(),
-        );
-        return Ok(build_early_failure(EarlyFailureInput {
-            cfg: ctx.cfg,
-            crate_name: &crate_name,
-            inputs: ctx.inputs,
-            cache: ctx.cache_report,
-            doctor: ctx.doctor,
-            runtime: ctx.runtime_inspection.report,
-            baseline_audit: ctx.baseline_audit,
-            required_count: contract.theorems.len(),
-            errors: vec![starter_err.clone()],
-            structured: vec![diag],
-            diagnostics: starter_err,
-            started: ctx.started,
-        }));
-    }
-
     let extract_key = compute_extract_key_if_cached(&ctx, &isolated)?;
-    let extract_cache_ctx = match (&ctx.cache_root, &extract_key) {
-        (Some(root), Some(key)) => Some(ExtractCacheContext {
-            cache_root: root,
-            cache_key: key,
-        }),
-        _ => None,
-    };
-
+    let extract_cache_ctx = build_extract_cache_context(&ctx.cache_root, &extract_key);
     let extracted =
         run_hax_extraction_with_cache(&isolated, ctx.cfg, ctx.toolchain, extract_cache_ctx)?;
     ctx.cache_report.extract = extracted.cache_report;
@@ -500,31 +522,9 @@ fn run_strict_or_critical(
     };
 
     ctx.inputs.extracted_lean_sha256 = Some(sha256_bytes(extracted_body.as_bytes()));
-
-    let compat_adapter_lean = (ctx.cfg.runtime.native_clamp_adapter
-        && ctx.runtime_inspection.report.native_clamp_adapter_enabled
-        && extracted
-            .native_clamp_audit
-            .as_ref()
-            .is_some_and(|a| a.llbc_verified))
-    .then_some(NATIVE_CLAMP_ADAPTER_LEAN);
-
-    let model_cache = match (&ctx.cache_root, &extract_key) {
-        (Some(root), Some(key)) => Some(ModelCacheContext {
-            cache_root: root,
-            extract_cache_key: key,
-            prelude_source: &ctx.inputs.prelude_source,
-            prelude_sha256: ctx.inputs.prelude_sha256.as_deref(),
-            helpers_sha256: &ctx.inputs.helpers_sha256,
-            tool_lock_sha256: ctx.inputs.tool_lock_sha256.as_deref(),
-            toolchain_digest_sha256: &ctx.inputs.toolchain_digest_sha256,
-            runtime_manifest_sha256: ctx.inputs.runtime_manifest_sha256.as_deref(),
-            runtime_bundle_sha256: ctx.inputs.runtime_bundle_sha256.as_deref(),
-            native_clamp_adapter_enabled: ctx.inputs.native_clamp_adapter_enabled,
-            native_clamp_adapter_sha256: ctx.inputs.native_clamp_adapter_sha256.as_deref(),
-        }),
-        _ => None,
-    };
+    let compat_adapter_lean =
+        select_compat_adapter_lean(&ctx, extracted.native_clamp_audit.as_ref());
+    let model_cache = build_model_cache_context(&ctx, &extract_key);
 
     let cmp = run_lake_comparator(&ComparatorInput {
         workspace_dir: isolated._temp.path(),
@@ -576,9 +576,111 @@ fn run_strict_or_critical(
     ))
 }
 
+fn prepare_strict_workspace_and_cache<'a>(
+    mut ctx: VerifyContext<'a>,
+    contract: &ResolvedContract,
+    spec_texts: &[String],
+) -> std::result::Result<(VerifyContext<'a>, IsolatedWorkspace), Box<VerifyReport>> {
+    let isolated = match prepare_isolated_crate_for_config(ctx.cfg, ctx.toolchain) {
+        Ok(iso) => iso,
+        Err(ws_err) => {
+            return Err(Box::new(build_workspace_prep_failure_report(
+                ctx,
+                ws_err,
+                contract.theorems.len(),
+                contract.coverage.enabled,
+            )));
+        }
+    };
+    attach_workspace_inputs(&mut ctx.inputs, &isolated);
+    let crate_name = isolated.crate_name.clone();
+
+    if let Err(cache_err) = finalize_cache_root_after_workspace(&mut ctx, &isolated) {
+        return Err(Box::new(build_extract_cache_failure_report(
+            ctx,
+            &crate_name,
+            cache_err,
+            contract.theorems.len(),
+            contract.coverage.enabled,
+        )));
+    }
+
+    if let Some(starter_err) = check_starter_forbidden(spec_texts) {
+        let diag = simple_diag(
+            DiagnosticStage::Baseline,
+            RootCauseCategory::ForbiddenConstruct,
+            starter_err.clone(),
+        );
+        return Err(Box::new(build_early_failure(EarlyFailureInput {
+            cfg: ctx.cfg,
+            crate_name: &crate_name,
+            inputs: ctx.inputs,
+            cache: ctx.cache_report,
+            doctor: ctx.doctor,
+            runtime: ctx.runtime_inspection.report,
+            baseline_audit: ctx.baseline_audit,
+            required_count: contract.theorems.len(),
+            errors: vec![starter_err.clone()],
+            structured: vec![diag],
+            diagnostics: starter_err,
+            started: ctx.started,
+        })));
+    }
+
+    Ok((ctx, isolated))
+}
+
+fn build_extract_cache_context<'a>(
+    cache_root: &'a Option<PathBuf>,
+    extract_key: &'a Option<String>,
+) -> Option<ExtractCacheContext<'a>> {
+    match (cache_root, extract_key) {
+        (Some(root), Some(key)) => Some(ExtractCacheContext {
+            cache_root: root,
+            cache_key: key,
+        }),
+        _ => None,
+    }
+}
+
+fn select_compat_adapter_lean(
+    ctx: &VerifyContext<'_>,
+    native_clamp_audit: Option<&NativeClampAuditReport>,
+) -> Option<&'static str> {
+    (ctx.cfg.runtime.native_clamp_adapter
+        && ctx.runtime_inspection.report.native_clamp_adapter_enabled
+        && native_clamp_audit.is_some_and(|a| a.llbc_verified))
+    .then_some(NATIVE_CLAMP_ADAPTER_LEAN)
+}
+
+fn build_model_cache_context<'a>(
+    ctx: &'a VerifyContext<'_>,
+    extract_key: &'a Option<String>,
+) -> Option<ModelCacheContext<'a>> {
+    match (&ctx.cache_root, extract_key) {
+        (Some(root), Some(key)) => Some(ModelCacheContext {
+            cache_root: root,
+            extract_cache_key: key,
+            prelude_source: &ctx.inputs.prelude_source,
+            prelude_sha256: ctx.inputs.prelude_sha256.as_deref(),
+            helpers_sha256: &ctx.inputs.helpers_sha256,
+            tool_lock_sha256: ctx.inputs.tool_lock_sha256.as_deref(),
+            toolchain_digest_sha256: &ctx.inputs.toolchain_digest_sha256,
+            runtime_manifest_sha256: ctx.inputs.runtime_manifest_sha256.as_deref(),
+            runtime_bundle_sha256: ctx.inputs.runtime_bundle_sha256.as_deref(),
+            native_clamp_adapter_enabled: ctx.inputs.native_clamp_adapter_enabled,
+            native_clamp_adapter_sha256: ctx.inputs.native_clamp_adapter_sha256.as_deref(),
+        }),
+        _ => None,
+    }
+}
+
 mod strict;
 use strict::*;
 mod lightweight;
 use lightweight::*;
 mod helpers;
 use helpers::*;
+
+#[cfg(test)]
+mod tests;
