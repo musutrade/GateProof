@@ -1,0 +1,25 @@
+{
+  "schema": "harness-policy/v1",
+  "rules": [
+    {
+      "id": "gateproof.functions.crap",
+      "scope": {
+        "kind": "subject",
+        "subject": "functions"
+      },
+      "metric": "risk.crap",
+      "operator": "le",
+      "limit": {
+        "type": "rational",
+        "numerator": 30,
+        "denominator": 1
+      },
+      "required": true,
+      "on_violation": "fail",
+      "remediation_classes": [
+        "reduce_function_complexity",
+        "increase_meaningful_coverage"
+      ]
+    }
+  ]
+}

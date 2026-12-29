@@ -1,0 +1,68 @@
+version = 2
+
+[project]
+name = "gateproof"
+default_profile = "full"
+hook_profile = "hook"
+
+[paths]
+reports = ".harness-gate/reports"
+audit_config = ".harness-gate/audit.toml"
+secrets_config = ".harness-gate/secrets.toml"
+
+[paths.aliases.gateproof]
+path = "."
+
+[policy]
+required_steps = ["rust-fmt", "rust-clippy", "module-hygiene", "rust-test"]
+
+[scope]
+unmatched = "all"
+
+[[scope.rules]]
+patterns = ["src/**", "tests/**", "Cargo.toml", "Cargo.lock", "clippy.toml", "scripts/**", ".harness-gate/**"]
+components = ["gateproof"]
+
+[[steps]]
+id = "rust-fmt"
+label = "Rust formatting check"
+component = "gateproof"
+profiles = ["hook", "full"]
+program = "cargo"
+args = ["fmt", "--", "--check"]
+cwd = "{root}"
+log = "rust_fmt.log"
+timeout_secs = 60
+
+[[steps]]
+id = "rust-clippy"
+label = "Rust Clippy (-D warnings)"
+component = "gateproof"
+profiles = ["hook", "full"]
+program = "cargo"
+args = ["clippy", "--locked", "--all-targets", "--", "-D", "warnings"]
+cwd = "{root}"
+log = "rust_clippy.log"
+timeout_secs = 300
+
+[[steps]]
+id = "module-hygiene"
+label = "Module line-count and lint-suppression hygiene"
+component = "gateproof"
+profiles = ["hook", "full"]
+program = "python3"
+args = ["scripts/check_module_hygiene.py"]
+cwd = "{root}"
+log = "module_hygiene.log"
+timeout_secs = 60
+
+[[steps]]
+id = "rust-test"
+label = "Rust unit and contract tests"
+component = "gateproof"
+profiles = ["full"]
+program = "cargo"
+args = ["test", "--locked"]
+cwd = "{root}"
+log = "rust_test.log"
+timeout_secs = 600

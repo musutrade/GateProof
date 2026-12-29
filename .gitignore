@@ -1,5 +1,6 @@
 /target/
-/.harness-gate/
+/.harness-gate/reports/
+/.harness-gate/collector-nonces/
 /tmp/
 **/*.rs.bk
 *.swp

@@ -23,7 +23,7 @@
 - **Keep production files small**: Every production `src/**/*.rs` file must stay **<= 850 lines** (enforced by `python3 scripts/check_module_hygiene.py`). Put unit tests in sibling `tests.rs` files rather than appending hundreds of test lines to production files.
 - **Zero `too_many_arguments` suppressions**: `#[allow(clippy::too_many_arguments)]` is forbidden (`0` allowed, enforced by `scripts/check_module_hygiene.py`); use explicit context/request structs instead.
 - **Cognitive complexity**: Keep `clippy.toml` (`cognitive-complexity-threshold = 10`) clean under `cargo clippy --locked --all-targets -- -D warnings`.
-- **Upcoming CRAP Gate (`GateProof#1`)**: Once `musutrade/GateProbes#111` (`rust-treesitter-line-crap/v1`) lands, wire `harness-gate` + CRAP (`<= 30`) & coverage (`>= 80%`) ratchet before starting `#104`.
+- **CRAP Gate (active, `rust-source-risk 0.4.0` + `harness-gate 0.15.2`)**: Every changed or added production function on PRs must satisfy exact **CRAP `<= 30`** under `.harness-gate/crap-policy.json` (enforced by `scripts/run_crap_gate.py --diff-base origin/main --enforce`).
 
 ## Standard Validation Commands
 
@@ -33,4 +33,9 @@ cargo clippy --locked --all-targets -- -D warnings
 python3 scripts/check_module_hygiene.py
 cargo test --locked
 cargo build --locked --release
+
+# GateHouse flow & CRAP gate (diff-scoped PR enforcement / full audit)
+harness-gate config check
+python3 scripts/run_crap_gate.py --diff-base origin/main --enforce
+python3 scripts/run_crap_gate.py --full --report-only
 ```
