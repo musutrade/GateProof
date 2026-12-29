@@ -283,3 +283,124 @@ theorem ok_proof (x lo hi : Std.I64) : x = x := by
         "single-command with_weak_namespace must not leak into subsequent unrelated commands"
     );
 }
+
+#[test]
+fn classify_extract_diagnostics_covers_fallback_timeout_and_multiline_float_suffix() {
+    let ok = CommandOutput {
+        exit_code: 0,
+        stdout: String::new(),
+        stderr: String::new(),
+        timed_out: false,
+    };
+    assert!(classify_extract_diagnostics(&ok, None).is_empty());
+
+    let timed_out = CommandOutput {
+        exit_code: -1,
+        stdout: String::new(),
+        stderr: String::new(),
+        timed_out: true,
+    };
+    let td = classify_extract_diagnostics(&timed_out, None);
+    assert_eq!(td[0].category, RootCauseCategory::ExtractTimeout);
+
+    let aeneas_fb = CommandOutput {
+        exit_code: 1,
+        stdout: "aeneas exited with status 1\nerror: failed translation\n".into(),
+        stderr: String::new(),
+        timed_out: false,
+    };
+    let af = classify_extract_diagnostics(&aeneas_fb, None);
+    assert_eq!(af[0].category, RootCauseCategory::AeneasExtractError);
+    assert_eq!(af[0].message, "error: failed translation");
+
+    let charon_fb = CommandOutput {
+        exit_code: 1,
+        stdout: String::new(),
+        stderr: "error[E0308]: mismatched types\n".into(),
+        timed_out: false,
+    };
+    let cf = classify_extract_diagnostics(&charon_fb, None);
+    assert_eq!(cf[0].category, RootCauseCategory::CharonExtractError);
+
+    let generic_fb = CommandOutput {
+        exit_code: 2,
+        stdout: "something failed".into(),
+        stderr: String::new(),
+        timed_out: false,
+    };
+    let gf = classify_extract_diagnostics(&generic_fb, None);
+    assert_eq!(gf[0].category, RootCauseCategory::AeneasExtractError);
+    assert_eq!(gf[0].message, "cargo-hax extraction failed");
+
+    // Multiline span with f32/f64 float suffix literal triggers UnsupportedFloatExpr.
+    let dir = tempfile::tempdir().unwrap();
+    fs::create_dir_all(dir.path().join("src")).unwrap();
+    fs::write(
+        dir.path().join("src/lib.rs"),
+        "pub fn f() -> f64 {\n    let x = 1_f64;\n    x + 0f32 as f64\n}\n",
+    )
+    .unwrap();
+    let out = CommandOutput {
+        exit_code: 1,
+        stdout: "[Error] Improperly typed constant value\nSource: 'src/lib.rs', lines 1:18-3:19\n"
+            .into(),
+        stderr: String::new(),
+        timed_out: false,
+    };
+    let fd = classify_extract_diagnostics(&out, Some(dir.path()));
+    assert_eq!(fd.len(), 1);
+    assert_eq!(fd[0].category, RootCauseCategory::UnsupportedFloatExpr);
+}
+
+#[test]
+fn extract_quoted_after_and_lean_keyword_and_multiline_external_axiom() {
+    assert_eq!(
+        extract_quoted_after("unknown identifier 'foo'", "unknown identifier "),
+        Some("foo".to_string())
+    );
+    assert_eq!(
+        extract_quoted_after("unknown identifier `bar`", "unknown identifier "),
+        Some("bar".to_string())
+    );
+    assert_eq!(
+        extract_quoted_after("unknown identifier \"baz\"", "unknown identifier "),
+        Some("baz".to_string())
+    );
+    assert_eq!(
+        extract_quoted_after("unknown identifier bare", "unknown identifier "),
+        None
+    );
+    assert_eq!(
+        extract_quoted_after("unknown identifier 'unclosed", "unknown identifier "),
+        None
+    );
+    assert_eq!(
+        extract_quoted_after("unknown identifier ''", "unknown identifier "),
+        None
+    );
+
+    let lean_out = "\
+Challenge.lean:1:0: error: statement do not match\n\
+Challenge.lean:2:0: error: Axiom 'bad' is not permitted\n\
+info: 't' depends on axioms: [sorryAx]\n\
+Challenge.lean:3:0: error: uses sorryAx\n\
+error: top-level failure\n";
+    let diags = classify_lean_diagnostics(lean_out, Some(1), DiagnosticStage::Lean);
+    assert_eq!(diags.len(), 5);
+    assert_eq!(diags[0].category, RootCauseCategory::StatementMismatch);
+    assert_eq!(diags[1].category, RootCauseCategory::ForbiddenAxiom);
+    assert_eq!(diags[2].category, RootCauseCategory::LeanElaborationError);
+    assert_eq!(diags[3].category, RootCauseCategory::ForbiddenAxiom);
+    assert_eq!(diags[4].category, RootCauseCategory::LeanElaborationError);
+
+    // Multi-line external axiom + dangling axiom at EOF
+    let mut ext_diags = Vec::new();
+    collect_external_decl_diags(
+        "Ext.lean",
+        "axiom\n  ext_sym : Nat\n\nopaque\n",
+        &mut ext_diags,
+    );
+    assert_eq!(ext_diags.len(), 2);
+    assert_eq!(ext_diags[0].symbol.as_deref(), Some("ext_sym"));
+    assert_eq!(ext_diags[1].symbol.as_deref(), Some("opaque"));
+}

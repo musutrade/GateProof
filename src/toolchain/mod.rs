@@ -405,16 +405,21 @@ fn resolve_rustup_toolchain_bin(
     let mut matches: Vec<PathBuf> = fs::read_dir(&tc_root)
         .ok()?
         .flatten()
-        .filter_map(|e| {
-            let name = e.file_name().into_string().ok()?;
-            let ok = name == prefix || name.starts_with(&format!("{prefix}-"));
-            let bin = e.path().join("bin");
-            (ok && is_executable_file(&bin.join("cargo")) && is_executable_file(&bin.join("rustc")))
-                .then_some(bin)
-        })
+        .filter_map(|e| toolchain_entry_bin_if_matches(&e, prefix))
         .collect();
     matches.sort();
     (matches.len() == 1).then(|| matches.remove(0))
+}
+
+fn toolchain_entry_bin_if_matches(entry: &fs::DirEntry, prefix: &str) -> Option<PathBuf> {
+    let name = entry.file_name().into_string().ok()?;
+    let matches_prefix = name == prefix || name.starts_with(&format!("{prefix}-"));
+    if !matches_prefix {
+        return None;
+    }
+    let bin = entry.path().join("bin");
+    (is_executable_file(&bin.join("cargo")) && is_executable_file(&bin.join("rustc")))
+        .then_some(bin)
 }
 
 fn resolve_real_rustup(search_dirs: &[PathBuf]) -> Option<PathBuf> {

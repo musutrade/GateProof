@@ -71,6 +71,20 @@ pub(super) fn parse_cfg_attr_meta_items(
     Ok(parsed.into_iter().collect())
 }
 
+fn cfg_attr_may_contain_path(
+    inner: &syn::Meta,
+    filter: &ActiveCfgFilter,
+    mod_name: &str,
+    depth: usize,
+) -> Result<bool> {
+    let nested = parse_cfg_attr_meta_items(inner, mod_name, depth)?;
+    if eval_cfg_meta(&nested[0], filter) == Some(false) {
+        return Ok(false);
+    }
+    let nested_inner: Vec<&syn::Meta> = nested.iter().skip(1).collect();
+    metas_may_contain_path(&nested_inner, filter, mod_name, depth + 1)
+}
+
 pub(super) fn metas_may_contain_path(
     items: &[&syn::Meta],
     filter: &ActiveCfgFilter,
@@ -81,12 +95,7 @@ pub(super) fn metas_may_contain_path(
         match classify_mod_path_attr(inner.path()) {
             ModPathAttrKind::Path => return Ok(true),
             ModPathAttrKind::CfgAttr => {
-                let nested = parse_cfg_attr_meta_items(inner, mod_name, depth)?;
-                if eval_cfg_meta(&nested[0], filter) == Some(false) {
-                    continue;
-                }
-                let nested_inner: Vec<&syn::Meta> = nested.iter().skip(1).collect();
-                if metas_may_contain_path(&nested_inner, filter, mod_name, depth + 1)? {
+                if cfg_attr_may_contain_path(inner, filter, mod_name, depth)? {
                     return Ok(true);
                 }
             }

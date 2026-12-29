@@ -155,20 +155,11 @@ pub fn run_hax_extraction_with_cache(
                 ));
             }
             RawExtractionOutcome::CacheCorrupted(err, rep) => {
-                let err_msg = err.to_string();
-                return Ok(empty_extract_result(
-                    CommandOutput {
-                        exit_code: 1,
-                        stdout: String::new(),
-                        stderr: err_msg,
-                        timed_out: false,
-                    },
+                return Ok(cache_corrupted_extract_result(
+                    err,
                     crate_ns,
                     rust_sources_sha256,
-                    None,
-                    Vec::new(),
                     rep,
-                    Some(err),
                 ));
             }
         };
@@ -222,6 +213,29 @@ fn empty_extract_result(
     }
 }
 
+fn cache_corrupted_extract_result(
+    err: CacheIntegrityError,
+    crate_namespace: String,
+    rust_sources_sha256: BTreeMap<String, String>,
+    cache_report: CacheLayerReport,
+) -> HaxExtractOnly {
+    let err_msg = err.to_string();
+    empty_extract_result(
+        CommandOutput {
+            exit_code: 1,
+            stdout: String::new(),
+            stderr: err_msg,
+            timed_out: false,
+        },
+        crate_namespace,
+        rust_sources_sha256,
+        None,
+        Vec::new(),
+        cache_report,
+        Some(err),
+    )
+}
+
 fn obtain_raw_extraction_outputs(
     isolated: &IsolatedWorkspace,
     cfg: &ResolvedVerifyConfig,
@@ -230,39 +244,72 @@ fn obtain_raw_extraction_outputs(
     cache_ctx: Option<ExtractCacheContext<'_>>,
 ) -> Result<RawExtractionOutcome> {
     let slots = build_extract_crate_slots(isolated);
-    if let Some(ctx) = cache_ctx {
-        match lookup_extract_cache(ctx.cache_root, ctx.cache_key, &slots) {
-            Ok(ExtractCacheLookup::Hit(restored)) => {
-                let rep = CacheLayerReport {
-                    status: "hit".to_string(),
-                    key_sha256: Some(ctx.cache_key.to_string()),
-                    stored: Some(false),
-                    verified_files: Some(restored.verified_files),
-                    elapsed_ms: Some(restored.elapsed_ms),
-                    detail: Some(
-                        "restored verified extraction artifacts into isolated TempDir".to_string(),
-                    ),
-                };
-                return Ok(RawExtractionOutcome::Ready(restored.extract_output, rep));
-            }
-            Ok(ExtractCacheLookup::Miss) => {}
-            Err(err) => {
-                let rep =
-                    CacheLayerReport::corrupted(Some(ctx.cache_key.to_string()), err.to_string());
-                return Ok(RawExtractionOutcome::CacheCorrupted(err, rep));
-            }
-        }
+    if let Some(hit_or_err) = try_lookup_extract_cache(cache_ctx, &slots) {
+        return Ok(hit_or_err);
     }
 
     let started = std::time::Instant::now();
     let run_env = build_hax_run_env(isolated, toolchain)?;
+    if let Some(dep_fail) =
+        run_workspace_dep_extractions(isolated, cfg, cargo, &run_env, cache_ctx, started)?
+    {
+        return Ok(dep_fail);
+    }
+    let (extract_output, elapsed_ms) =
+        match run_target_hax_extraction(isolated, cfg, cargo, &run_env, cache_ctx, started)? {
+            Ok(pair) => pair,
+            Err(failed) => return Ok(failed),
+        };
+    Ok(publish_extract_cache_outcome(
+        cache_ctx,
+        &slots,
+        extract_output,
+        elapsed_ms,
+    ))
+}
+
+fn try_lookup_extract_cache(
+    cache_ctx: Option<ExtractCacheContext<'_>>,
+    slots: &[crate::cache::ExtractCrateSlot<'_>],
+) -> Option<RawExtractionOutcome> {
+    let ctx = cache_ctx?;
+    match lookup_extract_cache(ctx.cache_root, ctx.cache_key, slots) {
+        Ok(ExtractCacheLookup::Hit(restored)) => {
+            let rep = CacheLayerReport {
+                status: "hit".to_string(),
+                key_sha256: Some(ctx.cache_key.to_string()),
+                stored: Some(false),
+                verified_files: Some(restored.verified_files),
+                elapsed_ms: Some(restored.elapsed_ms),
+                detail: Some(
+                    "restored verified extraction artifacts into isolated TempDir".to_string(),
+                ),
+            };
+            Some(RawExtractionOutcome::Ready(restored.extract_output, rep))
+        }
+        Ok(ExtractCacheLookup::Miss) => None,
+        Err(err) => {
+            let rep = CacheLayerReport::corrupted(Some(ctx.cache_key.to_string()), err.to_string());
+            Some(RawExtractionOutcome::CacheCorrupted(err, rep))
+        }
+    }
+}
+
+fn run_workspace_dep_extractions(
+    isolated: &IsolatedWorkspace,
+    cfg: &ResolvedVerifyConfig,
+    cargo: &Path,
+    run_env: &BTreeMap<String, String>,
+    cache_ctx: Option<ExtractCacheContext<'_>>,
+    started: std::time::Instant,
+) -> Result<Option<RawExtractionOutcome>> {
     for dep in &isolated.extract_deps {
         let dep_args = build_dep_hax_args(dep);
         let dep_out = run_with_clean_env_timeout(
             cargo,
             &dep_args,
             Some(&dep.isolated_dir),
-            &run_env,
+            run_env,
             cfg.hax_timeout_secs,
         )?;
         if dep_out.timed_out || dep_out.exit_code != 0 {
@@ -273,16 +320,26 @@ fn obtain_raw_extraction_outputs(
                 started.elapsed().as_millis() as u64,
                 "workspace dependency extraction failed; output not cached",
             );
-            return Ok(RawExtractionOutcome::ExtractFailed(dep_out, rep));
+            return Ok(Some(RawExtractionOutcome::ExtractFailed(dep_out, rep)));
         }
     }
+    Ok(None)
+}
 
+fn run_target_hax_extraction(
+    isolated: &IsolatedWorkspace,
+    cfg: &ResolvedVerifyConfig,
+    cargo: &Path,
+    run_env: &BTreeMap<String, String>,
+    cache_ctx: Option<ExtractCacheContext<'_>>,
+    started: std::time::Instant,
+) -> Result<std::result::Result<(CommandOutput, u64), RawExtractionOutcome>> {
     let hax_args = build_hax_args_for_workspace(cfg, isolated);
     let extract_output = run_with_clean_env_timeout(
         cargo,
         &hax_args,
         Some(&isolated.crate_dir),
-        &run_env,
+        run_env,
         cfg.hax_timeout_secs,
     )?;
     let elapsed_ms = started.elapsed().as_millis() as u64;
@@ -294,23 +351,31 @@ fn obtain_raw_extraction_outputs(
             elapsed_ms,
             "target crate extraction failed; output not cached",
         );
-        return Ok(RawExtractionOutcome::ExtractFailed(extract_output, rep));
-    }
-
-    let Some(ctx) = cache_ctx else {
-        return Ok(RawExtractionOutcome::Ready(
+        return Ok(Err(RawExtractionOutcome::ExtractFailed(
             extract_output,
-            CacheLayerReport::disabled(),
-        ));
+            rep,
+        )));
+    }
+    Ok(Ok((extract_output, elapsed_ms)))
+}
+
+fn publish_extract_cache_outcome(
+    cache_ctx: Option<ExtractCacheContext<'_>>,
+    slots: &[crate::cache::ExtractCrateSlot<'_>],
+    extract_output: CommandOutput,
+    elapsed_ms: u64,
+) -> RawExtractionOutcome {
+    let Some(ctx) = cache_ctx else {
+        return RawExtractionOutcome::Ready(extract_output, CacheLayerReport::disabled());
     };
-    match store_extract_cache(ctx.cache_root, ctx.cache_key, &slots, &extract_output) {
+    match store_extract_cache(ctx.cache_root, ctx.cache_key, slots, &extract_output) {
         Ok(outcome) => {
             let rep = make_extract_store_report(ctx, outcome, elapsed_ms);
-            Ok(RawExtractionOutcome::Ready(extract_output, rep))
+            RawExtractionOutcome::Ready(extract_output, rep)
         }
         Err(err) => {
             let rep = CacheLayerReport::corrupted(Some(ctx.cache_key.to_string()), err.to_string());
-            Ok(RawExtractionOutcome::CacheCorrupted(err, rep))
+            RawExtractionOutcome::CacheCorrupted(err, rep)
         }
     }
 }
@@ -391,6 +456,22 @@ struct ExtractAssemblyMeta {
     cache_report: CacheLayerReport,
 }
 
+fn merge_external_imports(dst: &mut Vec<String>, src: Vec<String>) {
+    for imp in src {
+        if !dst.contains(&imp) {
+            dst.push(imp);
+        }
+    }
+}
+
+fn format_external_diag_messages(diags: &[StructuredDiagnostic]) -> String {
+    diags
+        .iter()
+        .map(|d| d.message.as_str())
+        .collect::<Vec<_>>()
+        .join("; ")
+}
+
 fn assemble_workspace_dep(
     dep: &WorkspacePackageCopy,
     validated_cfgs: &[String],
@@ -398,13 +479,6 @@ fn assemble_workspace_dep(
     meta: &ExtractAssemblyMeta,
     state: &mut WorkspaceAssemblyState,
 ) -> Option<HaxExtractOnly> {
-    let extract_output = &meta.extract_output;
-    let target_crate_ns = meta.crate_ns.as_str();
-    let rust_sources_sha256 = &meta.rust_sources_sha256;
-    let cache_report = &meta.cache_report;
-    let dep_bodies = &mut state.dep_bodies;
-    let dep_external_imports = &mut state.external_imports;
-    let cross_crate_fqns = &mut state.cross_crate_fqns;
     let dep_cfg_filter = ActiveCfgFilter::from_resolved(&dep.resolved_features, validated_cfgs);
     match read_and_clean_crate_extraction(
         &dep.isolated_dir,
@@ -416,172 +490,173 @@ fn assemble_workspace_dep(
         &[],
     ) {
         Ok((assembled, external_diags)) => {
-            if !external_diags.is_empty() {
-                let msg = format!(
-                    "workspace dependency `{}` contains unproved external template declarations: {}",
-                    dep.package_name,
-                    external_diags
-                        .iter()
-                        .map(|d| d.message.as_str())
-                        .collect::<Vec<_>>()
-                        .join("; ")
-                );
-                return Some(empty_extract_result(
-                    extract_output.clone(),
-                    target_crate_ns.to_string(),
-                    rust_sources_sha256.clone(),
-                    Some(msg),
-                    external_diags,
-                    cache_report.clone(),
-                    None,
-                ));
-            }
-            if let Err(err) = record_cross_crate_fqns(
-                &dep.package_name,
-                &assembled.declarations,
-                cross_crate_fqns,
-            ) {
-                return Some(empty_extract_result(
-                    extract_output.clone(),
-                    target_crate_ns.to_string(),
-                    rust_sources_sha256.clone(),
-                    Some(err.to_string()),
-                    Vec::new(),
-                    cache_report.clone(),
-                    None,
-                ));
-            }
-            for imp in assembled.external_imports {
-                if !dep_external_imports.contains(&imp) {
-                    dep_external_imports.push(imp);
-                }
-            }
-            if !assembled.body.trim().is_empty() {
-                dep_bodies.push(assembled.body);
-            }
-            None
+            integrate_assembled_dep(dep, assembled, external_diags, meta, state)
         }
         Err(err) => Some(empty_extract_result(
-            extract_output.clone(),
-            target_crate_ns.to_string(),
-            rust_sources_sha256.clone(),
+            meta.extract_output.clone(),
+            meta.crate_ns.clone(),
+            meta.rust_sources_sha256.clone(),
             Some(format!(
                 "failed to assemble workspace dependency `{}`: {err}",
                 dep.package_name
             )),
             Vec::new(),
-            cache_report.clone(),
+            meta.cache_report.clone(),
             None,
         )),
     }
+}
+
+fn integrate_assembled_dep(
+    dep: &WorkspacePackageCopy,
+    assembled: AssembledExtraction,
+    external_diags: Vec<StructuredDiagnostic>,
+    meta: &ExtractAssemblyMeta,
+    state: &mut WorkspaceAssemblyState,
+) -> Option<HaxExtractOnly> {
+    if !external_diags.is_empty() {
+        let msg = format!(
+            "workspace dependency `{}` contains unproved external template declarations: {}",
+            dep.package_name,
+            format_external_diag_messages(&external_diags)
+        );
+        return Some(empty_extract_result(
+            meta.extract_output.clone(),
+            meta.crate_ns.clone(),
+            meta.rust_sources_sha256.clone(),
+            Some(msg),
+            external_diags,
+            meta.cache_report.clone(),
+            None,
+        ));
+    }
+    if let Err(err) = record_cross_crate_fqns(
+        &dep.package_name,
+        &assembled.declarations,
+        &mut state.cross_crate_fqns,
+    ) {
+        return Some(empty_extract_result(
+            meta.extract_output.clone(),
+            meta.crate_ns.clone(),
+            meta.rust_sources_sha256.clone(),
+            Some(err.to_string()),
+            Vec::new(),
+            meta.cache_report.clone(),
+            None,
+        ));
+    }
+    merge_external_imports(&mut state.external_imports, assembled.external_imports);
+    if !assembled.body.trim().is_empty() {
+        state.dep_bodies.push(assembled.body);
+    }
+    None
 }
 
 fn assemble_target_and_deps(
     isolated: &IsolatedWorkspace,
     cfg: &ResolvedVerifyConfig,
     meta: ExtractAssemblyMeta,
-    mut state: WorkspaceAssemblyState,
+    state: WorkspaceAssemblyState,
 ) -> Result<HaxExtractOnly> {
-    let ExtractAssemblyMeta {
-        extract_output,
-        crate_ns,
-        rust_sources_sha256,
-        cache_report,
-    } = meta;
-    let mut dep_bodies = state.dep_bodies;
-    let mut external_imports = state.external_imports;
-    let cross_crate_fqns = &mut state.cross_crate_fqns;
     let target_cfg_filter = ActiveCfgFilter::from_resolved(
         &isolated.target_resolved_features,
         &isolated.validated_cfgs,
     );
     match read_and_clean_crate_extraction(
         &isolated.crate_dir,
-        &crate_ns,
+        &meta.crate_ns,
         &isolated.crate_rel_dir,
         &target_cfg_filter,
         cfg.runtime.profile,
         cfg.keep_trait_impls,
         &cfg.extract_defs,
     ) {
-        Ok((assembled, external_diags)) => {
-            if !external_diags.is_empty() {
-                let msg = external_diags
-                    .iter()
-                    .map(|d| d.message.as_str())
-                    .collect::<Vec<_>>()
-                    .join("; ");
-                return Ok(empty_extract_result(
-                    extract_output,
-                    crate_ns,
-                    rust_sources_sha256,
-                    Some(msg),
-                    external_diags,
-                    cache_report,
-                    None,
-                ));
-            }
-            if let Err(err) = record_cross_crate_fqns(
-                &isolated.crate_name,
-                &assembled.declarations,
-                cross_crate_fqns,
-            ) {
-                return Ok(empty_extract_result(
-                    extract_output,
-                    crate_ns,
-                    rust_sources_sha256,
-                    Some(err.to_string()),
-                    Vec::new(),
-                    cache_report,
-                    None,
-                ));
-            }
-            let (native_clamp_audit, clamp_err, clamp_diags) =
-                audit_native_clamp_if_enabled(isolated, &crate_ns, cfg);
-            if let Some(msg) = clamp_err {
-                return Ok(HaxExtractOnly {
-                    extract_output,
-                    crate_namespace: crate_ns,
-                    extracted_lean: None,
-                    external_imports: Vec::new(),
-                    extracted_decls: Vec::new(),
-                    assembly_error: Some(msg),
-                    external_def_diagnostics: clamp_diags,
-                    rust_sources_sha256,
-                    native_clamp_audit,
-                    cache_report,
-                    cache_integrity_error: None,
-                });
-            }
-            for imp in assembled.external_imports {
-                if !external_imports.contains(&imp) {
-                    external_imports.push(imp);
-                }
-            }
-            dep_bodies.push(assembled.body);
-            Ok(HaxExtractOnly {
-                extract_output,
-                crate_namespace: crate_ns,
-                extracted_lean: Some(dep_bodies.join("\n\n")),
-                external_imports,
-                extracted_decls: assembled.declarations,
-                assembly_error: None,
-                external_def_diagnostics: Vec::new(),
-                rust_sources_sha256,
-                native_clamp_audit,
-                cache_report,
-                cache_integrity_error: None,
-            })
-        }
+        Ok((assembled, external_diags)) => Ok(integrate_assembled_target(
+            isolated,
+            cfg,
+            meta,
+            state,
+            assembled,
+            external_diags,
+        )),
         Err(err) => Ok(empty_extract_result(
-            extract_output,
-            crate_ns,
-            rust_sources_sha256,
+            meta.extract_output,
+            meta.crate_ns,
+            meta.rust_sources_sha256,
             Some(err.to_string()),
             Vec::new(),
-            cache_report,
+            meta.cache_report,
             None,
         )),
+    }
+}
+
+fn integrate_assembled_target(
+    isolated: &IsolatedWorkspace,
+    cfg: &ResolvedVerifyConfig,
+    meta: ExtractAssemblyMeta,
+    mut state: WorkspaceAssemblyState,
+    assembled: AssembledExtraction,
+    external_diags: Vec<StructuredDiagnostic>,
+) -> HaxExtractOnly {
+    if !external_diags.is_empty() {
+        let msg = format_external_diag_messages(&external_diags);
+        return empty_extract_result(
+            meta.extract_output,
+            meta.crate_ns,
+            meta.rust_sources_sha256,
+            Some(msg),
+            external_diags,
+            meta.cache_report,
+            None,
+        );
+    }
+    if let Err(err) = record_cross_crate_fqns(
+        &isolated.crate_name,
+        &assembled.declarations,
+        &mut state.cross_crate_fqns,
+    ) {
+        return empty_extract_result(
+            meta.extract_output,
+            meta.crate_ns,
+            meta.rust_sources_sha256,
+            Some(err.to_string()),
+            Vec::new(),
+            meta.cache_report,
+            None,
+        );
+    }
+    let (native_clamp_audit, clamp_err, clamp_diags) =
+        audit_native_clamp_if_enabled(isolated, &meta.crate_ns, cfg);
+    if let Some(msg) = clamp_err {
+        return HaxExtractOnly {
+            extract_output: meta.extract_output,
+            crate_namespace: meta.crate_ns,
+            extracted_lean: None,
+            external_imports: Vec::new(),
+            extracted_decls: Vec::new(),
+            assembly_error: Some(msg),
+            external_def_diagnostics: clamp_diags,
+            rust_sources_sha256: meta.rust_sources_sha256,
+            native_clamp_audit,
+            cache_report: meta.cache_report,
+            cache_integrity_error: None,
+        };
+    }
+    merge_external_imports(&mut state.external_imports, assembled.external_imports);
+    state.dep_bodies.push(assembled.body);
+    HaxExtractOnly {
+        extract_output: meta.extract_output,
+        crate_namespace: meta.crate_ns,
+        extracted_lean: Some(state.dep_bodies.join("\n\n")),
+        external_imports: state.external_imports,
+        extracted_decls: assembled.declarations,
+        assembly_error: None,
+        external_def_diagnostics: Vec::new(),
+        rust_sources_sha256: meta.rust_sources_sha256,
+        native_clamp_audit,
+        cache_report: meta.cache_report,
+        cache_integrity_error: None,
     }
 }
 
@@ -589,6 +664,8 @@ mod hax;
 pub use hax::*;
 mod lean_parse;
 use lean_parse::*;
+mod decl_header;
+use decl_header::*;
 mod assemble;
 pub use assemble::*;
 

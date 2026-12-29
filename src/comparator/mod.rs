@@ -114,23 +114,31 @@ pub struct ComparatorInput<'a> {
     pub model_cache: Option<ModelCacheContext<'a>>,
 }
 
-/// Compile and export `Model.lean`, ephemeral `Challenge.lean`, and `Solution.lean` inside a
-/// network-isolated (`--unshare-all`) `bwrap` sandbox with any frozen `aeneas_core` runtime
-/// mounted strictly read-only (`--ro-bind`), then judge the exports with `lake comparator`
-/// (Lean default kernel + `nanoda_bin` in `critical` mode).
-pub fn run_lake_comparator(input: &ComparatorInput<'_>) -> Result<ComparatorOutcome> {
-    let lake = input
-        .toolchain
+struct ComparatorTools<'a> {
+    lake: &'a Path,
+    lean: &'a Path,
+    bwrap: &'a Path,
+    lean_sysroot: std::path::PathBuf,
+    leanexport: std::path::PathBuf,
+}
+
+struct PreparedJudgeSources {
+    model_lean: String,
+    model_lean_sha256: String,
+    challenge_lean: String,
+    solution_lean: String,
+}
+
+fn resolve_comparator_tools(toolchain: &ResolvedToolchain) -> Result<ComparatorTools<'_>> {
+    let lake = toolchain
         .lake
         .as_deref()
         .context("`lake` executable not found (required for strict/critical mode)")?;
-    let lean = input
-        .toolchain
+    let lean = toolchain
         .lean
         .as_deref()
         .context("`lean` executable not found (required for strict/critical mode)")?;
-    let bwrap = input
-        .toolchain
+    let bwrap = toolchain
         .bwrap
         .as_deref()
         .context("`bwrap` executable not found (required for strict/critical mode)")?;
@@ -142,7 +150,18 @@ pub fn run_lake_comparator(input: &ComparatorInput<'_>) -> Result<ComparatorOutc
             leanexport.display()
         );
     }
+    Ok(ComparatorTools {
+        lake,
+        lean,
+        bwrap,
+        lean_sysroot,
+        leanexport,
+    })
+}
 
+fn prepare_judge_sources(
+    input: &ComparatorInput<'_>,
+) -> std::result::Result<PreparedJudgeSources, Box<ComparatorOutcome>> {
     let helper_texts: Vec<&str> = input
         .contract
         .helpers
@@ -178,79 +197,39 @@ pub fn run_lake_comparator(input: &ComparatorInput<'_>) -> Result<ComparatorOutc
         DiagnosticStage::Lean,
     ));
     if !static_diags.is_empty() {
-        return Ok(static_rejection_outcome(
+        return Err(Box::new(static_rejection_outcome(
             input,
             model_lean_sha256,
             static_diags,
-        ));
+        )));
     }
+    Ok(PreparedJudgeSources {
+        model_lean,
+        model_lean_sha256,
+        challenge_lean,
+        solution_lean,
+    })
+}
 
-    let (runtime_root, runtime_lib_rel) = resolve_readonly_runtime_mount(input)?;
-    let judge_temp = tempfile::Builder::new()
+fn create_judge_tempdir(workspace_dir: &Path) -> Result<tempfile::TempDir> {
+    tempfile::Builder::new()
         .prefix("hg-rust-lean-judge-")
-        .tempdir_in(input.workspace_dir)
+        .tempdir_in(workspace_dir)
         .or_else(|_| {
             tempfile::Builder::new()
                 .prefix("hg-rust-lean-judge-")
                 .tempdir()
         })
-        .context("failed to create ephemeral judge build directory")?;
-    let judge_dir = judge_temp.path();
-    fs::create_dir_all(judge_dir.join("out"))?;
-    write_judge_files(
-        judge_dir,
-        &model_lean,
-        &challenge_lean,
-        &solution_lean,
-        input.contract,
-        input.mode,
-    )?;
+        .context("failed to create ephemeral judge build directory")
+}
 
-    let extra_paths = vec!["/tmp/gp-work/out".to_string()];
-    let sandbox = SandboxSpec {
-        bwrap,
-        lean_sysroot: &lean_sysroot,
-        runtime_root,
-        runtime_lib_rel,
-        work_dir: judge_dir,
-        extra_lean_paths: &extra_paths,
-        timeout_secs: input.contract.lean_timeout_secs,
-    };
-
-    let build = compile_and_export_in_sandbox(SandboxCompileRequest {
-        sandbox: &sandbox,
-        lean,
-        leanexport: &leanexport,
-        judge_dir,
-        contract: input.contract,
-        runtime_profile: input.runtime_profile,
-        model_lean_sha256: &model_lean_sha256,
-        model_cache: input.model_cache.as_ref(),
-    })?;
-    if let Some(cache_err) = build.cache_integrity_error {
-        return Ok(cache_corruption_outcome(
-            input,
-            model_lean_sha256,
-            cache_err,
-            build.model_cache_report,
-        ));
-    }
-    if !build.build_ok {
-        let mut outcome = evaluate_comparator_output_with_build(ComparatorEvalInput {
-            diagnostic_output: build.output,
-            cmp_out: None,
-            fresh_lean_output: &build.fresh_lean_output,
-            challenge_output: &build.challenge_output,
-            lean_build_passed: false,
-            contract: input.contract,
-            mode: input.mode,
-            runtime_profile: input.runtime_profile,
-            model_lean_sha256,
-        });
-        outcome.model_cache_report = build.model_cache_report;
-        return Ok(outcome);
-    }
-
+fn execute_lake_comparator_step(
+    input: &ComparatorInput<'_>,
+    lake: &Path,
+    judge_dir: &Path,
+    build: SandboxBuildOutput,
+    model_lean_sha256: String,
+) -> Result<ComparatorOutcome> {
     let cmp_args = vec![
         "comparator".to_string(),
         "--config".to_string(),
@@ -268,7 +247,6 @@ pub fn run_lake_comparator(input: &ComparatorInput<'_>) -> Result<ComparatorOutc
         input.contract.lean_timeout_secs,
     )?;
     let diagnostic_output = merge_command_outputs(build.output, cmp_out.clone());
-
     let mut outcome = evaluate_comparator_output_with_build(ComparatorEvalInput {
         diagnostic_output,
         cmp_out: Some(&cmp_out),
@@ -282,6 +260,105 @@ pub fn run_lake_comparator(input: &ComparatorInput<'_>) -> Result<ComparatorOutc
     });
     outcome.model_cache_report = build.model_cache_report;
     Ok(outcome)
+}
+
+fn setup_judge_directory(
+    input: &ComparatorInput<'_>,
+    prepared: &PreparedJudgeSources,
+) -> Result<tempfile::TempDir> {
+    let judge_temp = create_judge_tempdir(input.workspace_dir)?;
+    let judge_dir = judge_temp.path();
+    fs::create_dir_all(judge_dir.join("out"))?;
+    write_judge_files(
+        judge_dir,
+        &prepared.model_lean,
+        &prepared.challenge_lean,
+        &prepared.solution_lean,
+        input.contract,
+        input.mode,
+    )?;
+    Ok(judge_temp)
+}
+
+fn evaluate_failed_sandbox_build(
+    input: &ComparatorInput<'_>,
+    build: SandboxBuildOutput,
+    model_lean_sha256: String,
+) -> ComparatorOutcome {
+    let mut outcome = evaluate_comparator_output_with_build(ComparatorEvalInput {
+        diagnostic_output: build.output,
+        cmp_out: None,
+        fresh_lean_output: &build.fresh_lean_output,
+        challenge_output: &build.challenge_output,
+        lean_build_passed: false,
+        contract: input.contract,
+        mode: input.mode,
+        runtime_profile: input.runtime_profile,
+        model_lean_sha256,
+    });
+    outcome.model_cache_report = build.model_cache_report;
+    outcome
+}
+
+/// Compile and export `Model.lean`, ephemeral `Challenge.lean`, and `Solution.lean` inside a
+/// network-isolated (`--unshare-all`) `bwrap` sandbox with any frozen `aeneas_core` runtime
+/// mounted strictly read-only (`--ro-bind`), then judge the exports with `lake comparator`
+/// (Lean default kernel + `nanoda_bin` in `critical` mode).
+pub fn run_lake_comparator(input: &ComparatorInput<'_>) -> Result<ComparatorOutcome> {
+    let tools = resolve_comparator_tools(input.toolchain)?;
+    let prepared = match prepare_judge_sources(input) {
+        Ok(sources) => sources,
+        Err(rejected) => return Ok(*rejected),
+    };
+
+    let (runtime_root, runtime_lib_rel) = resolve_readonly_runtime_mount(input)?;
+    let judge_temp = setup_judge_directory(input, &prepared)?;
+    let judge_dir = judge_temp.path();
+
+    let extra_paths = vec!["/tmp/gp-work/out".to_string()];
+    let sandbox = SandboxSpec {
+        bwrap: tools.bwrap,
+        lean_sysroot: &tools.lean_sysroot,
+        runtime_root,
+        runtime_lib_rel,
+        work_dir: judge_dir,
+        extra_lean_paths: &extra_paths,
+        timeout_secs: input.contract.lean_timeout_secs,
+    };
+
+    let build = compile_and_export_in_sandbox(SandboxCompileRequest {
+        sandbox: &sandbox,
+        lean: tools.lean,
+        leanexport: &tools.leanexport,
+        judge_dir,
+        contract: input.contract,
+        runtime_profile: input.runtime_profile,
+        model_lean_sha256: &prepared.model_lean_sha256,
+        model_cache: input.model_cache.as_ref(),
+    })?;
+    if let Some(cache_err) = build.cache_integrity_error {
+        return Ok(cache_corruption_outcome(
+            input,
+            prepared.model_lean_sha256,
+            cache_err,
+            build.model_cache_report,
+        ));
+    }
+    if !build.build_ok {
+        return Ok(evaluate_failed_sandbox_build(
+            input,
+            build,
+            prepared.model_lean_sha256,
+        ));
+    }
+
+    execute_lake_comparator_step(
+        input,
+        tools.lake,
+        judge_dir,
+        build,
+        prepared.model_lean_sha256,
+    )
 }
 
 struct SandboxBuildOutput {
@@ -351,67 +428,106 @@ struct SandboxCompileRequest<'a> {
     model_cache: Option<&'a ModelCacheContext<'a>>,
 }
 
-fn compile_and_export_in_sandbox(req: SandboxCompileRequest<'_>) -> Result<SandboxBuildOutput> {
-    let SandboxCompileRequest {
-        sandbox,
-        lean,
-        leanexport,
-        judge_dir,
-        contract,
-        runtime_profile,
-        model_lean_sha256,
-        model_cache,
-    } = req;
-    let mut combined_stdout = String::new();
-    let mut combined_stderr = String::new();
-    let mut fresh_lean_output = String::new();
-    let mut challenge_output = String::new();
+#[derive(Default)]
+struct SandboxLogAccumulator {
+    stdout: String,
+    stderr: String,
+    fresh_lean_output: String,
+    challenge_output: String,
+}
 
+impl SandboxLogAccumulator {
+    fn into_build_output(
+        self,
+        build_ok: bool,
+        exit_code: i32,
+        timed_out: bool,
+        model_cache_report: CacheLayerReport,
+        cache_integrity_error: Option<CacheIntegrityError>,
+    ) -> SandboxBuildOutput {
+        SandboxBuildOutput {
+            build_ok,
+            output: CommandOutput {
+                exit_code,
+                stdout: self.stdout,
+                stderr: self.stderr,
+                timed_out,
+            },
+            fresh_lean_output: self.fresh_lean_output,
+            challenge_output: self.challenge_output,
+            model_cache_report,
+            cache_integrity_error,
+        }
+    }
+}
+
+fn compile_and_export_in_sandbox(req: SandboxCompileRequest<'_>) -> Result<SandboxBuildOutput> {
+    let mut logs = SandboxLogAccumulator::default();
     let model_step = compile_or_restore_model(
-        sandbox,
-        lean,
-        judge_dir,
-        runtime_profile,
-        model_lean_sha256,
-        model_cache,
+        req.sandbox,
+        req.lean,
+        req.judge_dir,
+        req.runtime_profile,
+        req.model_lean_sha256,
+        req.model_cache,
     )?;
     if let Some(cache_err) = model_step.cache_integrity_error {
-        return Ok(SandboxBuildOutput {
-            build_ok: false,
-            output: CommandOutput {
-                exit_code: 1,
-                stdout: String::new(),
-                stderr: cache_err.to_string(),
-                timed_out: false,
-            },
-            fresh_lean_output,
-            challenge_output,
-            model_cache_report: model_step.cache_report,
-            cache_integrity_error: Some(cache_err),
-        });
+        logs.stderr = cache_err.to_string();
+        return Ok(logs.into_build_output(
+            false,
+            1,
+            false,
+            model_step.cache_report,
+            Some(cache_err),
+        ));
     }
     let model_cache_report = model_step.cache_report;
-    append_output(
-        &mut combined_stdout,
-        &mut combined_stderr,
-        &model_step.output,
-    );
+    append_output(&mut logs.stdout, &mut logs.stderr, &model_step.output);
     if !model_step.ok {
-        return Ok(SandboxBuildOutput {
-            build_ok: false,
-            output: CommandOutput {
-                exit_code: model_step.output.exit_code,
-                stdout: combined_stdout,
-                stderr: combined_stderr,
-                timed_out: model_step.output.timed_out,
-            },
-            fresh_lean_output,
-            challenge_output,
+        return Ok(logs.into_build_output(
+            false,
+            model_step.output.exit_code,
+            model_step.output.timed_out,
             model_cache_report,
-            cache_integrity_error: None,
-        });
+            None,
+        ));
     }
 
+    if let Some(failed) = compile_challenge_and_solution(req.sandbox, req.lean, &mut logs)? {
+        return Ok(logs.into_build_output(
+            false,
+            failed.exit_code,
+            failed.timed_out,
+            model_cache_report,
+            None,
+        ));
+    }
+
+    let targets = build_export_targets(req.contract);
+    if let Some(failed) = export_judge_modules(
+        req.sandbox,
+        req.leanexport,
+        req.judge_dir,
+        &targets,
+        &mut logs,
+    )? {
+        return Ok(logs.into_build_output(
+            false,
+            failed.exit_code,
+            failed.timed_out,
+            model_cache_report,
+            None,
+        ));
+    }
+
+    Ok(logs.into_build_output(true, 0, false, model_cache_report, None))
+}
+
+fn compile_challenge_and_solution(
+    sandbox: &SandboxSpec<'_>,
+    lean: &Path,
+    logs: &mut SandboxLogAccumulator,
+) -> Result<Option<CommandOutput>> {
     for (src, olean) in [
         ("Challenge.lean", "/tmp/gp-work/out/Challenge.olean"),
         ("Solution.lean", "/tmp/gp-work/out/Solution.olean"),
@@ -428,30 +544,26 @@ fn compile_and_export_in_sandbox(req: SandboxCompileRequest<'_>) -> Result<Sandb
         // Strictly isolate `GATE_TYPE_CONSTS` extraction to the controlled `Challenge.lean`
         // elaboration step so `Solution.lean` or comparator logs can NEVER forge/overwrite it.
         if src == "Challenge.lean" {
-            challenge_output = fresh_chunk.clone();
+            logs.challenge_output = fresh_chunk.clone();
         }
         if !fresh_chunk.trim().is_empty() {
-            append_line(&mut fresh_lean_output, &fresh_chunk);
+            append_line(&mut logs.fresh_lean_output, &fresh_chunk);
         }
-        append_output(&mut combined_stdout, &mut combined_stderr, &out);
+        append_output(&mut logs.stdout, &mut logs.stderr, &out);
         if out.timed_out || out.exit_code != 0 {
-            return Ok(SandboxBuildOutput {
-                build_ok: false,
-                output: CommandOutput {
-                    exit_code: out.exit_code,
-                    stdout: combined_stdout,
-                    stderr: combined_stderr,
-                    timed_out: out.timed_out,
-                },
-                fresh_lean_output,
-                challenge_output,
-                model_cache_report,
-                cache_integrity_error: None,
-            });
+            return Ok(Some(out));
         }
     }
+    Ok(None)
+}
 
-    let targets = build_export_targets(contract);
+fn export_judge_modules(
+    sandbox: &SandboxSpec<'_>,
+    leanexport: &Path,
+    judge_dir: &Path,
+    targets: &[String],
+    logs: &mut SandboxLogAccumulator,
+) -> Result<Option<CommandOutput>> {
     for (module, dest_file) in [
         ("Challenge", "challenge.export"),
         ("Solution", "solution.export"),
@@ -460,40 +572,15 @@ fn compile_and_export_in_sandbox(req: SandboxCompileRequest<'_>) -> Result<Sandb
         args.extend(targets.iter().cloned());
         let out = run_in_readonly_runtime_sandbox(sandbox, leanexport, &args, None)?;
         if out.timed_out || out.exit_code != 0 {
-            append_output(&mut combined_stdout, &mut combined_stderr, &out);
-            return Ok(SandboxBuildOutput {
-                build_ok: false,
-                output: CommandOutput {
-                    exit_code: out.exit_code,
-                    stdout: combined_stdout,
-                    stderr: combined_stderr,
-                    timed_out: out.timed_out,
-                },
-                fresh_lean_output,
-                challenge_output,
-                model_cache_report,
-                cache_integrity_error: None,
-            });
+            append_output(&mut logs.stdout, &mut logs.stderr, &out);
+            return Ok(Some(out));
         }
         fs::write(judge_dir.join(dest_file), out.stdout.as_bytes())?;
         if !out.stderr.trim().is_empty() {
-            append_line(&mut combined_stderr, &out.stderr);
+            append_line(&mut logs.stderr, &out.stderr);
         }
     }
-
-    Ok(SandboxBuildOutput {
-        build_ok: true,
-        output: CommandOutput {
-            exit_code: 0,
-            stdout: combined_stdout,
-            stderr: combined_stderr,
-            timed_out: false,
-        },
-        fresh_lean_output,
-        challenge_output,
-        model_cache_report,
-        cache_integrity_error: None,
-    })
+    Ok(None)
 }
 
 mod compile;

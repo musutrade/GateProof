@@ -175,6 +175,61 @@ pub(super) fn scan_rust_file(
     scan_items(state, loc, &parsed.items, mod_prefix, inherited_cfgs)
 }
 
+fn record_derive_item_attrs(
+    attrs: &[Attribute],
+    ident: &syn::Ident,
+    loc: SynFileLoc<'_>,
+    mod_prefix: &[String],
+    state: &mut SynScanState<'_>,
+) {
+    if !is_excluded_by_active_cfg(attrs, state.cfg_filter) {
+        collect_derive_sites(
+            attrs,
+            loc.rel_file,
+            mod_prefix,
+            &ident_unraw(ident),
+            state.derive_sites,
+        );
+    }
+}
+
+fn scan_single_item(
+    state: &mut SynScanState<'_>,
+    loc: SynFileLoc<'_>,
+    item: &Item,
+    mod_prefix: &[String],
+    inherited_cfgs: &[String],
+) -> Result<()> {
+    match item {
+        Item::Fn(func) => record_free_fn(
+            func,
+            loc.rel_file,
+            mod_prefix,
+            inherited_cfgs,
+            state.cfg_filter,
+            state.out,
+        ),
+        Item::Impl(item_impl) => record_impl_fns(
+            item_impl,
+            loc.rel_file,
+            mod_prefix,
+            inherited_cfgs,
+            state.cfg_filter,
+            state.out,
+        ),
+        Item::Struct(s) => {
+            record_derive_item_attrs(&s.attrs, &s.ident, loc, mod_prefix, state);
+            Ok(())
+        }
+        Item::Enum(e) => {
+            record_derive_item_attrs(&e.attrs, &e.ident, loc, mod_prefix, state);
+            Ok(())
+        }
+        Item::Mod(item_mod) => scan_mod_item(state, loc, item_mod, mod_prefix, inherited_cfgs),
+        _ => Ok(()),
+    }
+}
+
 pub(super) fn scan_items(
     state: &mut SynScanState<'_>,
     loc: SynFileLoc<'_>,
@@ -183,54 +238,7 @@ pub(super) fn scan_items(
     inherited_cfgs: &[String],
 ) -> Result<()> {
     for item in items {
-        match item {
-            Item::Fn(func) => {
-                record_free_fn(
-                    func,
-                    loc.rel_file,
-                    mod_prefix,
-                    inherited_cfgs,
-                    state.cfg_filter,
-                    state.out,
-                )?;
-            }
-            Item::Impl(item_impl) => {
-                record_impl_fns(
-                    item_impl,
-                    loc.rel_file,
-                    mod_prefix,
-                    inherited_cfgs,
-                    state.cfg_filter,
-                    state.out,
-                )?;
-            }
-            Item::Struct(s) => {
-                if !is_excluded_by_active_cfg(&s.attrs, state.cfg_filter) {
-                    collect_derive_sites(
-                        &s.attrs,
-                        loc.rel_file,
-                        mod_prefix,
-                        &ident_unraw(&s.ident),
-                        state.derive_sites,
-                    );
-                }
-            }
-            Item::Enum(e) => {
-                if !is_excluded_by_active_cfg(&e.attrs, state.cfg_filter) {
-                    collect_derive_sites(
-                        &e.attrs,
-                        loc.rel_file,
-                        mod_prefix,
-                        &ident_unraw(&e.ident),
-                        state.derive_sites,
-                    );
-                }
-            }
-            Item::Mod(item_mod) => {
-                scan_mod_item(state, loc, item_mod, mod_prefix, inherited_cfgs)?;
-            }
-            _ => {}
-        }
+        scan_single_item(state, loc, item, mod_prefix, inherited_cfgs)?;
     }
     Ok(())
 }
@@ -454,13 +462,23 @@ pub(super) fn format_generic_arg(arg: &GenericArgument) -> Option<String> {
 pub(super) fn format_syn_type(ty: &Type) -> String {
     match ty {
         Type::Path(tp) => format_syn_type_path(tp),
-        Type::Reference(r) => {
-            if r.mutability.is_some() {
-                format!("&mut {}", format_syn_type(&r.elem))
-            } else {
-                format!("&{}", format_syn_type(&r.elem))
-            }
-        }
+        Type::Reference(r) => format_syn_ref_type(r),
+        Type::Paren(p) => format_syn_type(&p.elem),
+        Type::Group(g) => format_syn_type(&g.elem),
+        other => format_syn_compound_type(other),
+    }
+}
+
+fn format_syn_ref_type(r: &syn::TypeReference) -> String {
+    if r.mutability.is_some() {
+        format!("&mut {}", format_syn_type(&r.elem))
+    } else {
+        format!("&{}", format_syn_type(&r.elem))
+    }
+}
+
+fn format_syn_compound_type(ty: &Type) -> String {
+    match ty {
         Type::Slice(s) => format!("[{}]", format_syn_type(&s.elem)),
         Type::Array(a) => format!("[{}; _]", format_syn_type(&a.elem)),
         Type::Tuple(t) => {
@@ -475,8 +493,6 @@ pub(super) fn format_syn_type(ty: &Type) -> String {
             };
             format!("*{kw} {}", format_syn_type(&p.elem))
         }
-        Type::Paren(p) => format_syn_type(&p.elem),
-        Type::Group(g) => format_syn_type(&g.elem),
         _ => "<unsupported_self_ty>".to_string(),
     }
 }
@@ -575,6 +591,37 @@ pub(super) fn resolve_custom_mod_dir(
     Ok(candidate)
 }
 
+fn resolve_custom_submodule_file(
+    crate_root: &Path,
+    attr_base: &Path,
+    mod_name: &str,
+    custom_rel: &str,
+) -> Result<(PathBuf, bool)> {
+    if Path::new(custom_rel).is_absolute() {
+        bail!(
+            "module `{mod_name}` declared absolute `#[path = \"{custom_rel}\"]` outside crate root"
+        );
+    }
+    let candidate = attr_base.join(custom_rel);
+    let canon_root = fs::canonicalize(crate_root)
+        .with_context(|| format!("canonicalize crate root {}", crate_root.display()))?;
+    if let Ok(canon_cand) = fs::canonicalize(&candidate) {
+        if !canon_cand.starts_with(&canon_root) {
+            bail!(
+                "module `{mod_name}` declared `#[path = \"{custom_rel}\"]` escaping crate root {}",
+                canon_root.display()
+            );
+        }
+        if canon_cand.is_file() {
+            return Ok((canon_cand, true));
+        }
+    }
+    bail!(
+        "module `{mod_name}` declared `#[path = ...]` pointing to missing file {}",
+        candidate.display()
+    )
+}
+
 pub(super) fn resolve_submodule_file(
     crate_root: &Path,
     parent_file: &Path,
@@ -584,29 +631,7 @@ pub(super) fn resolve_submodule_file(
     cfg_filter: &ActiveCfgFilter,
 ) -> Result<(PathBuf, bool)> {
     if let Some(custom_rel) = extract_active_path_attr(attrs, cfg_filter, mod_name)? {
-        if Path::new(&custom_rel).is_absolute() {
-            bail!(
-                "module `{mod_name}` declared absolute `#[path = \"{custom_rel}\"]` outside crate root"
-            );
-        }
-        let candidate = scope.attr_base.join(&custom_rel);
-        let canon_root = fs::canonicalize(crate_root)
-            .with_context(|| format!("canonicalize crate root {}", crate_root.display()))?;
-        if let Ok(canon_cand) = fs::canonicalize(&candidate) {
-            if !canon_cand.starts_with(&canon_root) {
-                bail!(
-                    "module `{mod_name}` declared `#[path = \"{custom_rel}\"]` escaping crate root {}",
-                    canon_root.display()
-                );
-            }
-            if canon_cand.is_file() {
-                return Ok((canon_cand, true));
-            }
-        }
-        bail!(
-            "module `{mod_name}` declared `#[path = ...]` pointing to missing file {}",
-            candidate.display()
-        );
+        return resolve_custom_submodule_file(crate_root, scope.attr_base, mod_name, &custom_rel);
     }
 
     let direct = scope.inline_child_base.join(format!("{mod_name}.rs"));

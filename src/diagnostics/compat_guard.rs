@@ -1,5 +1,31 @@
 use super::*;
 
+fn classify_sorry_ax_error(
+    trimmed: &str,
+    span: Option<SourceSpan>,
+    exit_code: Option<i32>,
+    stage_hint: DiagnosticStage,
+) -> StructuredDiagnostic {
+    let is_print_axioms_info =
+        trimmed.starts_with("info:") || trimmed.contains("depends on axioms:");
+    StructuredDiagnostic {
+        stage: stage_hint,
+        category: if is_print_axioms_info {
+            RootCauseCategory::LeanElaborationError
+        } else {
+            RootCauseCategory::ForbiddenAxiom
+        },
+        message: trimmed.to_string(),
+        span,
+        exit_code,
+        symbol: Some("sorryAx".to_string()),
+    }
+}
+
+fn is_lean_error_line(trimmed: &str) -> bool {
+    trimmed.contains(": error:") || trimmed.contains(": error(") || trimmed.starts_with("error:")
+}
+
 pub(super) fn classify_lean_keyword_error(
     trimmed: &str,
     span: Option<SourceSpan>,
@@ -29,33 +55,18 @@ pub(super) fn classify_lean_keyword_error(
         });
     }
     if trimmed.contains("sorryAx") {
-        let is_print_axioms_info =
-            trimmed.starts_with("info:") || trimmed.contains("depends on axioms:");
-        return Some(StructuredDiagnostic {
-            stage: stage_hint,
-            category: if is_print_axioms_info {
-                RootCauseCategory::LeanElaborationError
-            } else {
-                RootCauseCategory::ForbiddenAxiom
-            },
-            message: trimmed.to_string(),
-            span,
-            exit_code,
-            symbol: Some("sorryAx".to_string()),
-        });
+        return Some(classify_sorry_ax_error(
+            trimmed, span, exit_code, stage_hint,
+        ));
     }
-    if trimmed.contains(": error:") || trimmed.contains(": error(") || trimmed.starts_with("error:")
-    {
-        return Some(StructuredDiagnostic {
-            stage: stage_hint,
-            category: RootCauseCategory::LeanElaborationError,
-            message: trimmed.to_string(),
-            span,
-            exit_code,
-            symbol: None,
-        });
-    }
-    None
+    is_lean_error_line(trimmed).then(|| StructuredDiagnostic {
+        stage: stage_hint,
+        category: RootCauseCategory::LeanElaborationError,
+        message: trimmed.to_string(),
+        span,
+        exit_code,
+        symbol: None,
+    })
 }
 
 pub(super) fn extract_missing_symbol(line: &str) -> Option<String> {
@@ -395,64 +406,77 @@ pub(super) struct CompatSegmentCtx<'a> {
     pub(super) active_ns: &'a [String],
 }
 
+fn handle_mutual_segment(state: &mut CompatScanState) {
+    let entry = if state.active_cmd == ActiveUserCmd::PendingWeakNsCmd && !state.weak_ns.is_empty()
+    {
+        UserScopeEntry::Namespace(std::mem::take(&mut state.weak_ns))
+    } else {
+        state.weak_ns.clear();
+        UserScopeEntry::Section(None)
+    };
+    state.scope_stack.push(entry);
+    state.active_cmd = ActiveUserCmd::None;
+}
+
+fn handle_named_decl_segment(
+    ctx: &CompatSegmentCtx<'_>,
+    kw: &'static str,
+    tail: &str,
+    state: &mut CompatScanState,
+    diags: &mut Vec<StructuredDiagnostic>,
+) {
+    let effective_ns = active_ns_for_new_cmd(ctx.active_ns, state);
+    if tail.is_empty() {
+        state.active_cmd = ActiveUserCmd::PendingDeclName(kw, ctx.line_num);
+        return;
+    }
+    if let Some(tok) = first_lean_decl_token(tail) {
+        check_compat_alias_target(
+            ctx.file_label,
+            ctx.line_num,
+            ctx.stage,
+            kw,
+            &tok,
+            &effective_ns,
+            diags,
+        );
+    }
+    state.active_cmd = ActiveUserCmd::None;
+    state.weak_ns.clear();
+}
+
 pub(super) fn process_compat_alias_segment(
     ctx: &CompatSegmentCtx<'_>,
     state: &mut CompatScanState,
     diags: &mut Vec<StructuredDiagnostic>,
 ) {
-    let &CompatSegmentCtx {
-        file_label,
-        line_num,
-        stage,
-        trimmed,
-        is_indented,
-        active_ns,
-    } = ctx;
-    let rest = strip_decl_modifiers_loop(trimmed);
+    let rest = strip_decl_modifiers_loop(ctx.trimmed);
     if rest.is_empty() {
         return;
     }
     if rest == "mutual" {
-        let entry =
-            if state.active_cmd == ActiveUserCmd::PendingWeakNsCmd && !state.weak_ns.is_empty() {
-                UserScopeEntry::Namespace(std::mem::take(&mut state.weak_ns))
-            } else {
-                state.weak_ns.clear();
-                UserScopeEntry::Section(None)
-            };
-        state.scope_stack.push(entry);
-        state.active_cmd = ActiveUserCmd::None;
+        handle_mutual_segment(state);
         return;
     }
-
     if let Some((kw, tail)) = match_keyword_prefix(rest, META_OR_INSTANCE_KEYWORDS, true) {
-        let effective_ns = active_ns_for_new_cmd(active_ns, state);
+        let effective_ns = active_ns_for_new_cmd(ctx.active_ns, state);
         state.active_cmd = ActiveUserCmd::MetaOrInstance(kw);
-        check_meta_command_segment(file_label, line_num, stage, kw, tail, &effective_ns, diags);
+        check_meta_command_segment(
+            ctx.file_label,
+            ctx.line_num,
+            ctx.stage,
+            kw,
+            tail,
+            &effective_ns,
+            diags,
+        );
         return;
     }
     if let Some((kw, tail)) = match_keyword_prefix(rest, NAMED_DECL_KEYWORDS, false) {
-        let effective_ns = active_ns_for_new_cmd(active_ns, state);
-        if tail.is_empty() {
-            state.active_cmd = ActiveUserCmd::PendingDeclName(kw, line_num);
-        } else {
-            if let Some(tok) = first_lean_decl_token(tail) {
-                check_compat_alias_target(
-                    file_label,
-                    line_num,
-                    stage,
-                    kw,
-                    &tok,
-                    &effective_ns,
-                    diags,
-                );
-            }
-            state.active_cmd = ActiveUserCmd::None;
-            state.weak_ns.clear();
-        }
+        handle_named_decl_segment(ctx, kw, tail, state, diags);
         return;
     }
-    if !is_indented
+    if !ctx.is_indented
         && !rest.ends_with(" in")
         && NEUTRAL_CMD_PREFIXES.iter().any(|p| rest.starts_with(p))
     {
@@ -461,7 +485,13 @@ pub(super) fn process_compat_alias_segment(
         return;
     }
     handle_compat_continuation(
-        file_label, line_num, stage, trimmed, active_ns, state, diags,
+        ctx.file_label,
+        ctx.line_num,
+        ctx.stage,
+        ctx.trimmed,
+        ctx.active_ns,
+        state,
+        diags,
     );
 }
 
@@ -508,6 +538,12 @@ pub(super) fn handle_compat_continuation(
     }
 }
 
+fn is_keyword_boundary(after: &str, allow_colon_suffix: bool) -> bool {
+    let basic = after.starts_with(char::is_whitespace)
+        || matches!(after.as_bytes().first(), Some(b'[' | b'(' | b'{'));
+    basic || (allow_colon_suffix && matches!(after.as_bytes().first(), Some(b':' | b'"')))
+}
+
 pub(super) fn match_keyword_prefix<'a>(
     rest: &'a str,
     keywords: &[&'static str],
@@ -518,12 +554,7 @@ pub(super) fn match_keyword_prefix<'a>(
             return Some((kw, ""));
         }
         if let Some(after) = rest.strip_prefix(kw) {
-            let valid_boundary = after.starts_with(char::is_whitespace)
-                || after.starts_with('[')
-                || after.starts_with('(')
-                || after.starts_with('{')
-                || (allow_colon_suffix && (after.starts_with(':') || after.starts_with('"')));
-            if valid_boundary {
+            if is_keyword_boundary(after, allow_colon_suffix) {
                 return Some((kw, after.trim_start()));
             }
         }

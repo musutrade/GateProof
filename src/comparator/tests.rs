@@ -716,3 +716,453 @@ Your solution is okay!\n";
         .stdout
         .contains("nanoda kernel accepts the solution"));
 }
+
+fn write_cmp_exec(path: &Path, script: &str) {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).unwrap();
+    }
+    fs::write(path, script).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+}
+
+const FAKE_BWRAP_SH: &str = r#"#!/bin/sh
+WORK=""
+while [ "$#" -gt 0 ]; do
+  if [ "$1" = "--bind" ] && [ "$3" = "/tmp/gp-work" ]; then
+    WORK="$2"
+    shift 3
+  elif [ "$1" = "--" ]; then
+    shift
+    break
+  else
+    shift
+  fi
+done
+[ -n "$WORK" ] && cd "$WORK"
+CMD="$1"
+shift
+N="$#"
+i=0
+while [ "$i" -lt "$N" ]; do
+  arg="$1"
+  shift
+  case "$arg" in
+    /tmp/gp-work/*) arg="$WORK/${arg#/tmp/gp-work/}" ;;
+  esac
+  set -- "$@" "$arg"
+  i=$((i + 1))
+done
+exec "$CMD" "$@"
+"#;
+
+fn make_fake_comparator_toolchain(
+    dir: &Path,
+    lean_script: &str,
+    leanexport_script: &str,
+    lake_script: &str,
+) -> ResolvedToolchain {
+    let sysroot = dir.join("lean-sysroot");
+    let lean = sysroot.join("bin/lean");
+    let leanexport = sysroot.join("bin/leanexport");
+    let lake = sysroot.join("bin/lake");
+    let bwrap = dir.join("bin/bwrap");
+    write_cmp_exec(&lean, lean_script);
+    write_cmp_exec(&leanexport, leanexport_script);
+    write_cmp_exec(&lake, lake_script);
+    write_cmp_exec(&bwrap, FAKE_BWRAP_SH);
+
+    let mut tc = crate::toolchain::discover_toolchain(&crate::cli::ToolchainArgs {
+        lean: Some(lean),
+        lake: Some(lake),
+        bwrap: Some(bwrap),
+        ..crate::cli::ToolchainArgs::default()
+    });
+    tc.conflicts.clear();
+    tc
+}
+
+fn sample_strict_contract(mode: VerificationMode) -> ResolvedContract {
+    let mut allowed_axioms = BTreeSet::new();
+    allowed_axioms.insert("propext".to_string());
+    allowed_axioms.insert("Quot.sound".to_string());
+    ResolvedContract {
+        contract_path: PathBuf::from("formal-contract.toml"),
+        base_dir: PathBuf::from("."),
+        contract_sha256: "abc".into(),
+        mode,
+        manifest: PathBuf::from("Cargo.toml"),
+        manifest_rel: "Cargo.toml".into(),
+        package: None,
+        features: Vec::new(),
+        no_default_features: false,
+        cfg: Vec::new(),
+        require_lockfile: false,
+        include_namespaces: None,
+        charon_args: None,
+        aeneas_args: None,
+        prelude: None,
+        helpers: Vec::new(),
+        specs: Vec::new(),
+        keep_trait_impls: false,
+        extract_defs: Vec::new(),
+        hax_timeout_secs: 30,
+        lean_timeout_secs: 30,
+        runtime: crate::runtime::ResolvedRuntimeConfig::default(),
+        allowed_axioms,
+        coverage: CoverageConfig::default(),
+        theorems: vec![TheoremChallenge {
+            name: "t_ok".into(),
+            open_namespaces: vec!["demo".into()],
+            statement: "theorem t_ok : True".into(),
+        }],
+        obligations: BTreeMap::new(),
+        waivers: BTreeMap::new(),
+    }
+}
+
+#[test]
+fn offline_run_lake_comparator_full_lifecycle_model_cache_hit_and_tamper() {
+    let dir = tempfile::tempdir().unwrap();
+    let lean_ok = r#"#!/bin/sh
+OUT=""
+SRC=""
+while [ "$#" -gt 0 ]; do
+  if [ "$1" = "-o" ]; then OUT="$2"; shift 2
+  else SRC="$1"; shift
+  fi
+done
+[ -n "$OUT" ] && printf 'OLEAN:%s' "$SRC" > "$OUT"
+if [ "$SRC" = "Challenge.lean" ]; then
+  echo "info: Challenge.lean:9:0: GATE_TYPE_CONSTS t_ok [demo.f, True]"
+fi
+if [ "$SRC" = "Solution.lean" ]; then
+  echo "'t_ok' depends on axioms: [propext]"
+fi
+exit 0
+"#;
+    let export_ok = "#!/bin/sh\necho \"EXPORT:$1\"\necho 'export warn' >&2\nexit 0\n";
+    let lake_ok = concat!(
+        "#!/bin/sh\n",
+        "test -f comparator.json || exit 2\n",
+        "test -f challenge.export || exit 3\n",
+        "test -f solution.export || exit 4\n",
+        "echo 'Running nanoda kernel on solution'\n",
+        "echo 'nanoda kernel accepts the solution'\n",
+        "echo 'Running Lean default kernel on solution'\n",
+        "echo 'Lean default kernel accepts the solution'\n",
+        "echo 'Your solution is okay!'\n",
+        "exit 0\n"
+    );
+
+    let tc = make_fake_comparator_toolchain(dir.path(), lean_ok, export_ok, lake_ok);
+    let contract = sample_strict_contract(VerificationMode::Critical);
+    let specs = vec!["theorem t_ok : True := trivial\n".to_string()];
+    let cache_root = dir.path().join("cache");
+    fs::create_dir_all(&cache_root).unwrap();
+    let helpers_sha = BTreeMap::new();
+    let extract_key = "1".repeat(64);
+    let td_sha = "2".repeat(64);
+    let prelude_sha = "3".repeat(64);
+
+    let cmp_input = ComparatorInput {
+        workspace_dir: dir.path(),
+        crate_ns: "demo",
+        prelude_text: "import Std\n",
+        extracted_body: "def f : Nat := 1\n",
+        external_imports: &[],
+        spec_texts: &specs,
+        contract: &contract,
+        mode: VerificationMode::Critical,
+        runtime_profile: RuntimeProfile::MinimalPrelude,
+        runtime_inspection: None,
+        compat_adapter_lean: None,
+        toolchain: &tc,
+        model_cache: Some(ModelCacheContext {
+            cache_root: &cache_root,
+            extract_cache_key: &extract_key,
+            prelude_source: "builtin_minimal_prelude",
+            prelude_sha256: Some(&prelude_sha),
+            helpers_sha256: &helpers_sha,
+            tool_lock_sha256: None,
+            toolchain_digest_sha256: &td_sha,
+            runtime_manifest_sha256: None,
+            runtime_bundle_sha256: None,
+            native_clamp_adapter_enabled: false,
+            native_clamp_adapter_sha256: None,
+        }),
+    };
+
+    // 1) Cold miss -> compiles Model.lean, stores to cache, runs kernels -> passes
+    let cold = run_lake_comparator(&cmp_input).unwrap();
+    assert!(cold.report.solution_okay, "errors={:?}", cold.report.errors);
+    assert!(cold.report.lean_kernel_accepted);
+    assert_eq!(cold.report.nanoda_kernel_accepted, Some(true));
+    assert_eq!(cold.model_cache_report.status, "miss");
+    assert_eq!(cold.model_cache_report.stored, Some(true));
+    assert!(cold.proved_theorems.contains("t_ok"));
+    assert!(cold.elaborated_type_constants["t_ok"].contains("demo.f"));
+    let cache_key = cold.model_cache_report.key_sha256.clone().unwrap();
+
+    // 2) Warm hit -> restores Model.olean from cache, still runs Challenge/Solution/lake fresh
+    let warm = run_lake_comparator(&cmp_input).unwrap();
+    assert!(warm.report.solution_okay, "errors={:?}", warm.report.errors);
+    assert_eq!(warm.model_cache_report.status, "hit");
+    assert_eq!(warm.model_cache_report.stored, Some(false));
+
+    // 3) Tamper cached Model.olean -> fail-closed cache_corruption_outcome
+    let cached_olean = cache_root
+        .join("model/v1")
+        .join(&cache_key)
+        .join("payload/Model.olean");
+    fs::write(&cached_olean, b"TAMPERED_MODEL_OLEAN").unwrap();
+    let corrupted = run_lake_comparator(&cmp_input).unwrap();
+    assert!(!corrupted.report.solution_okay);
+    assert!(corrupted.cache_integrity_error.is_some());
+    assert_eq!(corrupted.model_cache_report.status, "corrupted");
+}
+
+#[test]
+fn offline_run_lake_comparator_covers_failure_static_rejection_runtime_mount_and_helpers() {
+    let dir = tempfile::tempdir().unwrap();
+    let contract = sample_strict_contract(VerificationMode::Strict);
+    let specs_ok = vec!["theorem t_ok : True := trivial\n".to_string()];
+
+    // Missing tools fail fast
+    let mut empty_tc = crate::toolchain::discover_toolchain(&crate::cli::ToolchainArgs::default());
+    empty_tc.lake = None;
+    empty_tc.lean = None;
+    empty_tc.bwrap = None;
+    let missing_in = ComparatorInput {
+        workspace_dir: dir.path(),
+        crate_ns: "demo",
+        prelude_text: "",
+        extracted_body: "",
+        external_imports: &[],
+        spec_texts: &specs_ok,
+        contract: &contract,
+        mode: VerificationMode::Strict,
+        runtime_profile: RuntimeProfile::MinimalPrelude,
+        runtime_inspection: None,
+        compat_adapter_lean: None,
+        toolchain: &empty_tc,
+        model_cache: None,
+    };
+    assert!(run_lake_comparator(&missing_in).is_err());
+
+    // Static rejection of forbidden `axiom` in Solution.lean before sandbox execution
+    let lean_ok = "#!/bin/sh\nexit 0\n";
+    let tc_ok = make_fake_comparator_toolchain(dir.path(), lean_ok, lean_ok, lean_ok);
+    let bad_specs = vec!["axiom cheat : False\ntheorem t_ok : True := trivial\n".to_string()];
+    let static_out = run_lake_comparator(&ComparatorInput {
+        workspace_dir: dir.path(),
+        crate_ns: "demo",
+        prelude_text: "",
+        extracted_body: "def f := 1\n",
+        external_imports: &[],
+        spec_texts: &bad_specs,
+        contract: &contract,
+        mode: VerificationMode::Strict,
+        runtime_profile: RuntimeProfile::MinimalPrelude,
+        runtime_inspection: None,
+        compat_adapter_lean: None,
+        toolchain: &tc_ok,
+        model_cache: None,
+    })
+    .unwrap();
+    assert!(!static_out.report.solution_okay);
+    assert!(!static_out.static_diagnostics.is_empty());
+
+    // AeneasCore runtime mount checks: missing inspection & unhealthy inspection -> Err
+    let missing_rt = run_lake_comparator(&ComparatorInput {
+        workspace_dir: dir.path(),
+        crate_ns: "demo",
+        prelude_text: "",
+        extracted_body: "def f := 1\n",
+        external_imports: &[],
+        spec_texts: &specs_ok,
+        contract: &contract,
+        mode: VerificationMode::Strict,
+        runtime_profile: RuntimeProfile::AeneasCore,
+        runtime_inspection: None,
+        compat_adapter_lean: None,
+        toolchain: &tc_ok,
+        model_cache: None,
+    });
+    assert!(missing_rt.is_err());
+
+    let unhealthy_insp = RuntimeBundleInspection {
+        report: crate::runtime::RuntimeProbeReport {
+            profile: RuntimeProfile::AeneasCore,
+            healthy: false,
+            offline_only: true,
+            manifest_schema: None,
+            bundle_dir: None,
+            manifest_path: None,
+            manifest_sha256: None,
+            bundle_sha256: None,
+            tool_lock_sha256: None,
+            native_clamp_adapter_enabled: false,
+            native_clamp_adapter_id: None,
+            native_clamp_adapter_sha256: None,
+            verified_file_count: None,
+            bundle_digest_ms: None,
+            lean_toolchain: None,
+            declared_packages: BTreeMap::new(),
+            missing_packages: Vec::new(),
+            missing_modules: Vec::new(),
+            probed_modules: BTreeMap::new(),
+            probed_symbols: BTreeMap::new(),
+            import_probe_exit_code: None,
+            import_probe_diagnostic: None,
+            errors: vec!["corrupted runtime".to_string()],
+            diagnostics: Vec::new(),
+        },
+        lean_path_entries: Vec::new(),
+        package_dirs: Vec::new(),
+        flat_lib_dir: None,
+        bundle_root: Some(dir.path().to_path_buf()),
+        runtime_lib_rel: Some("lib/lean".to_string()),
+    };
+    let bad_rt = run_lake_comparator(&ComparatorInput {
+        workspace_dir: dir.path(),
+        crate_ns: "demo",
+        prelude_text: "",
+        extracted_body: "def f := 1\n",
+        external_imports: &[],
+        spec_texts: &specs_ok,
+        contract: &contract,
+        mode: VerificationMode::Strict,
+        runtime_profile: RuntimeProfile::AeneasCore,
+        runtime_inspection: Some(&unhealthy_insp),
+        compat_adapter_lean: None,
+        toolchain: &tc_ok,
+        model_cache: None,
+    });
+    assert!(bad_rt.is_err());
+
+    // Model.lean compile failure (with cache -> not cached), Challenge.lean failure, and leanexport failure
+    let d_mfail = dir.path().join("mfail");
+    let tc_mfail = make_fake_comparator_toolchain(
+        &d_mfail,
+        "#!/bin/sh\necho 'error: Model.lean:1:0: syntax error' >&2\nexit 1\n",
+        lean_ok,
+        lean_ok,
+    );
+    let mfail = run_lake_comparator(&ComparatorInput {
+        workspace_dir: &d_mfail,
+        crate_ns: "demo",
+        prelude_text: "",
+        extracted_body: "def f := 1\n",
+        external_imports: &[],
+        spec_texts: &specs_ok,
+        contract: &contract,
+        mode: VerificationMode::Strict,
+        runtime_profile: RuntimeProfile::MinimalPrelude,
+        runtime_inspection: None,
+        compat_adapter_lean: None,
+        toolchain: &tc_mfail,
+        model_cache: None,
+    })
+    .unwrap();
+    assert!(!mfail.report.lean_build_passed);
+
+    let d_cfail = dir.path().join("cfail");
+    let tc_cfail = make_fake_comparator_toolchain(
+        &d_cfail,
+        r#"#!/bin/sh
+for a in "$@"; do
+  if [ "$a" = "Challenge.lean" ]; then echo 'error: Challenge.lean:2:0: bad type' >&2; exit 1; fi
+done
+exit 0
+"#,
+        lean_ok,
+        lean_ok,
+    );
+    let cfail = run_lake_comparator(&ComparatorInput {
+        workspace_dir: &d_cfail,
+        crate_ns: "demo",
+        prelude_text: "",
+        extracted_body: "def f := 1\n",
+        external_imports: &[],
+        spec_texts: &specs_ok,
+        contract: &contract,
+        mode: VerificationMode::Strict,
+        runtime_profile: RuntimeProfile::MinimalPrelude,
+        runtime_inspection: None,
+        compat_adapter_lean: None,
+        toolchain: &tc_cfail,
+        model_cache: None,
+    })
+    .unwrap();
+    assert!(!cfail.report.lean_build_passed);
+
+    let d_efail = dir.path().join("efail");
+    let tc_efail = make_fake_comparator_toolchain(
+        &d_efail,
+        lean_ok,
+        "#!/bin/sh\necho 'leanexport failed' >&2\nexit 1\n",
+        lean_ok,
+    );
+    let efail = run_lake_comparator(&ComparatorInput {
+        workspace_dir: &d_efail,
+        crate_ns: "demo",
+        prelude_text: "",
+        extracted_body: "def f := 1\n",
+        external_imports: &[],
+        spec_texts: &specs_ok,
+        contract: &contract,
+        mode: VerificationMode::Strict,
+        runtime_profile: RuntimeProfile::MinimalPrelude,
+        runtime_inspection: None,
+        compat_adapter_lean: None,
+        toolchain: &tc_efail,
+        model_cache: None,
+    })
+    .unwrap();
+    assert!(!efail.report.lean_build_passed);
+
+    // Helper coverage: build_export_targets with Quot.sound, make_model_store_report variants, collect_comparator_errors timeout
+    let targets = build_export_targets(&contract);
+    assert!(targets.contains(&"Quot.lift".to_string()));
+    assert!(targets.contains(&"t_ok".to_string()));
+    assert_eq!(
+        make_model_store_report(
+            "k".into(),
+            CacheStoreOutcome::Published { verified_files: 1 },
+            5
+        )
+        .stored,
+        Some(true)
+    );
+    assert_eq!(
+        make_model_store_report(
+            "k".into(),
+            CacheStoreOutcome::VerifiedConcurrentWinner { verified_files: 1 },
+            5
+        )
+        .stored,
+        Some(false)
+    );
+    assert_eq!(
+        make_model_store_report("k".into(), CacheStoreOutcome::Skipped, 5).stored,
+        Some(false)
+    );
+    let timeout_errs = collect_comparator_errors(
+        &CommandOutput {
+            exit_code: -1,
+            stdout: String::new(),
+            stderr: "unpermitted axiom sorryAx\n".to_string(),
+            timed_out: true,
+        },
+        "unpermitted axiom sorryAx\n",
+        false,
+        Some(false),
+        false,
+    );
+    assert!(timeout_errs.iter().any(|e| e.contains("timed out")));
+    assert!(timeout_errs.iter().any(|e| e.contains("unpermitted axiom")));
+}

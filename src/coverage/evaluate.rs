@@ -290,6 +290,56 @@ pub(super) fn handle_mapped_fn(
     }
 }
 
+fn evaluate_baseline_grounding(
+    base_thms: &[String],
+    mapped_theorems: &[String],
+    func_path: &str,
+    input: &CoverageEvalInput<'_>,
+) -> String {
+    let base_all_direct = !base_thms.is_empty()
+        && base_thms
+            .iter()
+            .all(|thm| theorem_directly_references_fn(thm, func_path, input));
+    let cand_all_direct = !mapped_theorems.is_empty()
+        && mapped_theorems
+            .iter()
+            .all(|thm| theorem_directly_references_fn(thm, func_path, input));
+    if base_all_direct && cand_all_direct {
+        "baseline_approved".to_string()
+    } else {
+        "ungrounded_pending_arbitration".to_string()
+    }
+}
+
+fn evaluate_candidate_grounding(
+    mapped_theorems: &[String],
+    func_path: &str,
+    input: &CoverageEvalInput<'_>,
+) -> String {
+    let mut has_transitive = false;
+    for thm_name in mapped_theorems {
+        let Some(elaborated_consts) = input.elaborated_type_constants.get(thm_name.as_str()) else {
+            continue;
+        };
+        let referenced_fns = find_elaborated_local_fns(
+            elaborated_consts,
+            input.llbc_fns,
+            input.lean_const_by_function,
+        );
+        if referenced_fns.contains(func_path) {
+            return "direct_elaborated_type_reference".to_string();
+        }
+        if any_fn_reaches_target(&referenced_fns, func_path, input.llbc_fns) {
+            has_transitive = true;
+        }
+    }
+    if has_transitive {
+        "transitive_llbc_call".to_string()
+    } else {
+        "ungrounded_pending_arbitration".to_string()
+    }
+}
+
 pub(super) fn evaluate_mapping_grounding(
     func_path: &str,
     mapped_theorems: &[String],
@@ -315,49 +365,10 @@ pub(super) fn evaluate_mapping_grounding(
         .baseline_contract
         .and_then(|base| base.obligations.get(func_path))
     {
-        let base_all_direct = !base_thms.is_empty()
-            && base_thms
-                .iter()
-                .all(|thm| theorem_directly_references_fn(thm, func_path, input));
-        let cand_all_direct = !mapped_theorems.is_empty()
-            && mapped_theorems
-                .iter()
-                .all(|thm| theorem_directly_references_fn(thm, func_path, input));
-        return if base_all_direct && cand_all_direct {
-            "baseline_approved".to_string()
-        } else {
-            "ungrounded_pending_arbitration".to_string()
-        };
+        return evaluate_baseline_grounding(base_thms, mapped_theorems, func_path, input);
     }
 
-    let mut has_direct = false;
-    let mut has_transitive = false;
-
-    for thm_name in mapped_theorems {
-        let Some(elaborated_consts) = input.elaborated_type_constants.get(thm_name.as_str()) else {
-            continue;
-        };
-        let referenced_fns = find_elaborated_local_fns(
-            elaborated_consts,
-            input.llbc_fns,
-            input.lean_const_by_function,
-        );
-        if referenced_fns.contains(func_path) {
-            has_direct = true;
-            break;
-        }
-        if any_fn_reaches_target(&referenced_fns, func_path, input.llbc_fns) {
-            has_transitive = true;
-        }
-    }
-
-    if has_direct {
-        "direct_elaborated_type_reference".to_string()
-    } else if has_transitive {
-        "transitive_llbc_call".to_string()
-    } else {
-        "ungrounded_pending_arbitration".to_string()
-    }
+    evaluate_candidate_grounding(mapped_theorems, func_path, input)
 }
 
 pub(super) fn theorem_directly_references_fn(

@@ -116,29 +116,12 @@ fn default_version() -> u32 {
 }
 
 pub fn resolve_verify_config(args: &VerifyArgs, cwd: &Path) -> Result<ResolvedVerifyConfig> {
-    let baseline_contract = match &args.baseline_contract {
-        Some(path) => Some(load_formal_contract(&resolve_relative(cwd, path))?),
-        None => None,
-    };
-
+    let baseline_contract = load_optional_baseline(&args.baseline_contract, cwd)?;
     let (file_cfg, base_dir, missing_config_err) =
         load_optional_config(args, cwd, baseline_contract.is_some())?;
-    let contract_path = resolve_contract_path(args, &file_cfg, &base_dir, cwd);
 
-    if let Some(c_path) = contract_path {
-        if !c_path.is_file() && baseline_contract.is_some() {
-            return Ok(missing_candidate_for_baseline(
-                args,
-                &base_dir,
-                baseline_contract,
-                format!(
-                    "candidate formal contract not found at {}",
-                    c_path.display()
-                ),
-            ));
-        }
-        let contract = load_formal_contract(&c_path)?;
-        return build_config_from_contract(args, contract, baseline_contract);
+    if let Some(c_path) = resolve_contract_path(args, &file_cfg, &base_dir, cwd) {
+        return resolve_contract_verify_config(args, &c_path, &base_dir, baseline_contract);
     }
 
     if let Some(err_msg) = missing_config_err {
@@ -163,20 +146,60 @@ pub fn resolve_verify_config(args: &VerifyArgs, cwd: &Path) -> Result<ResolvedVe
     build_lightweight_config(args, file_cfg, base_dir, mode, baseline_contract)
 }
 
+fn load_optional_baseline(path: &Option<PathBuf>, cwd: &Path) -> Result<Option<ResolvedContract>> {
+    match path {
+        Some(p) => Ok(Some(load_formal_contract(&resolve_relative(cwd, p))?)),
+        None => Ok(None),
+    }
+}
+
+fn resolve_contract_verify_config(
+    args: &VerifyArgs,
+    c_path: &Path,
+    base_dir: &Path,
+    baseline_contract: Option<ResolvedContract>,
+) -> Result<ResolvedVerifyConfig> {
+    if !c_path.is_file() && baseline_contract.is_some() {
+        return Ok(missing_candidate_for_baseline(
+            args,
+            base_dir,
+            baseline_contract,
+            format!(
+                "candidate formal contract not found at {}",
+                c_path.display()
+            ),
+        ));
+    }
+    let contract = load_formal_contract(c_path)?;
+    build_config_from_contract(args, contract, baseline_contract)
+}
+
+fn select_non_empty_strings(cli: &[String], fallback: Vec<String>) -> Vec<String> {
+    if cli.is_empty() {
+        fallback
+    } else {
+        cli.to_vec()
+    }
+}
+
+fn resolve_contract_cli_specs(cli_specs: &[PathBuf], contract: &ResolvedContract) -> Vec<PathBuf> {
+    if cli_specs.is_empty() {
+        contract.specs.clone()
+    } else {
+        cli_specs
+            .iter()
+            .map(|p| resolve_relative(&contract.base_dir, p))
+            .collect()
+    }
+}
+
 fn build_config_from_contract(
     args: &VerifyArgs,
     contract: ResolvedContract,
     baseline_contract: Option<ResolvedContract>,
 ) -> Result<ResolvedVerifyConfig> {
     let mode = args.mode.unwrap_or(contract.mode);
-    let specs = if args.specs.is_empty() {
-        contract.specs.clone()
-    } else {
-        args.specs
-            .iter()
-            .map(|p| resolve_relative(&contract.base_dir, p))
-            .collect()
-    };
+    let specs = resolve_contract_cli_specs(&args.specs, &contract);
     let required_theorems = contract.theorems.iter().map(|t| t.name.clone()).collect();
     let helpers = contract
         .helpers
@@ -188,17 +211,9 @@ fn build_config_from_contract(
     if let Some(cli_prof) = args.runtime_profile {
         runtime.profile = cli_prof;
     }
-    let features = if args.features.is_empty() {
-        contract.features.clone()
-    } else {
-        args.features.clone()
-    };
+    let features = select_non_empty_strings(&args.features, contract.features.clone());
     let no_default_features = args.no_default_features || contract.no_default_features;
-    let cfg = if args.cfgs.is_empty() {
-        contract.cfg.clone()
-    } else {
-        args.cfgs.clone()
-    };
+    let cfg = select_non_empty_strings(&args.cfgs, contract.cfg.clone());
     let require_lockfile = args.require_lockfile || contract.require_lockfile;
 
     Ok(ResolvedVerifyConfig {
@@ -249,11 +264,7 @@ fn build_lightweight_config(
     let specs = resolve_specs(&args.specs, &file_cfg.lean, &base_dir, &cwd)?;
     let allowed_axioms = resolve_allowed_axioms(&args.allow_axioms, &file_cfg.axioms.allowed)?;
     let required_theorems = resolve_required_theorems(&args.theorems, &file_cfg.theorems.required);
-    let extract_defs = if args.extract_defs.is_empty() {
-        file_cfg.lean.extract_defs
-    } else {
-        args.extract_defs.clone()
-    };
+    let extract_defs = select_non_empty_strings(&args.extract_defs, file_cfg.lean.extract_defs);
 
     let runtime = resolve_runtime_config(
         &base_dir,
@@ -263,17 +274,9 @@ fn build_lightweight_config(
         None,
     )?;
 
-    let features = if args.features.is_empty() {
-        file_cfg.crate_cfg.features
-    } else {
-        args.features.clone()
-    };
+    let features = select_non_empty_strings(&args.features, file_cfg.crate_cfg.features);
     let no_default_features = args.no_default_features || file_cfg.crate_cfg.no_default_features;
-    let cfg = if args.cfgs.is_empty() {
-        file_cfg.crate_cfg.cfg
-    } else {
-        args.cfgs.clone()
-    };
+    let cfg = select_non_empty_strings(&args.cfgs, file_cfg.crate_cfg.cfg);
     let require_lockfile = args.require_lockfile || file_cfg.crate_cfg.require_lockfile;
 
     Ok(ResolvedVerifyConfig {
@@ -373,27 +376,22 @@ fn resolve_contract_path(
     }
 }
 
+fn resolve_optional_config_path(args: &VerifyArgs, cwd: &Path) -> Option<PathBuf> {
+    if let Some(path) = &args.config {
+        return Some(resolve_relative(cwd, path));
+    }
+    let candidate = cwd.join(DEFAULT_CONFIG_REL);
+    let can_autodetect =
+        args.specs.is_empty() && args.manifest.is_none() && args.contract.is_none();
+    (can_autodetect && candidate.is_file()).then_some(candidate)
+}
+
 fn load_optional_config(
     args: &VerifyArgs,
     cwd: &Path,
     has_baseline: bool,
 ) -> Result<(FileConfig, PathBuf, Option<String>)> {
-    let config_path = match &args.config {
-        Some(path) => Some(resolve_relative(cwd, path)),
-        None => {
-            let candidate = cwd.join(DEFAULT_CONFIG_REL);
-            if candidate.is_file()
-                && args.specs.is_empty()
-                && args.manifest.is_none()
-                && args.contract.is_none()
-            {
-                Some(candidate)
-            } else {
-                None
-            }
-        }
-    };
-    let Some(path) = config_path else {
+    let Some(path) = resolve_optional_config_path(args, cwd) else {
         return Ok((FileConfig::default(), cwd.to_path_buf(), None));
     };
     if !path.is_file() && has_baseline {
@@ -607,5 +605,123 @@ required = ["thm_a", "thm_b"]
         let mut args2 = empty_verify_args();
         args2.config = Some(sorry_cfg);
         assert!(resolve_verify_config(&args2, dir.path()).is_err());
+
+        let v2_cfg = dir.path().join("v2.toml");
+        fs::write(&v2_cfg, "version = 2\n").unwrap();
+        let mut args3 = empty_verify_args();
+        args3.config = Some(v2_cfg);
+        assert!(resolve_verify_config(&args3, dir.path())
+            .unwrap_err()
+            .to_string()
+            .contains("unsupported lean-formal config version"));
+    }
+
+    #[test]
+    fn resolves_contract_config_and_cli_overrides_and_baseline_missing_errors() {
+        let dir = tempdir().unwrap();
+        let proofs = dir.path().join("proofs");
+        fs::create_dir_all(&proofs).unwrap();
+        fs::write(proofs.join("Prelude.lean"), "-- prelude\n").unwrap();
+        fs::write(proofs.join("Helper.lean"), "-- helper\n").unwrap();
+        fs::write(proofs.join("Spec.lean"), "theorem t : True := trivial\n").unwrap();
+        let contract_path = proofs.join("formal-contract.toml");
+        fs::write(
+            &contract_path,
+            r#"
+version = 1
+mode = "strict"
+[crate]
+manifest = "Cargo.toml"
+features = ["base_feat"]
+cfg = ["base_cfg"]
+[lean]
+prelude = "proofs/Prelude.lean"
+helpers = ["proofs/Helper.lean"]
+specs = ["proofs/Spec.lean"]
+[[theorems]]
+name = "t"
+statement = "theorem t : True"
+"#,
+        )
+        .unwrap();
+
+        let mut args = empty_verify_args();
+        args.contract = Some(contract_path.clone());
+        let resolved = resolve_verify_config(&args, dir.path()).unwrap();
+        assert_eq!(resolved.mode, VerificationMode::Strict);
+        assert_eq!(resolved.features, vec!["base_feat"]);
+        assert_eq!(resolved.cfg, vec!["base_cfg"]);
+        assert_eq!(resolved.required_theorems, vec!["t"]);
+        assert_eq!(resolved.helpers, vec![proofs.join("Helper.lean")]);
+        assert!(resolved.contract.is_some());
+
+        // CLI overrides take precedence over contract defaults.
+        let mut ov = empty_verify_args();
+        ov.contract = Some(contract_path.clone());
+        ov.mode = Some(VerificationMode::Critical);
+        ov.runtime_profile = Some(RuntimeProfile::AeneasCore);
+        ov.specs = vec![PathBuf::from("proofs/Override.lean")];
+        ov.features = vec!["cli_feat".into()];
+        ov.cfgs = vec!["cli_cfg".into()];
+        ov.no_default_features = true;
+        ov.require_lockfile = true;
+        ov.hax_timeout_secs = Some(99);
+        ov.lean_timeout_secs = Some(77);
+        let ov_res = resolve_verify_config(&ov, dir.path()).unwrap();
+        assert_eq!(ov_res.mode, VerificationMode::Critical);
+        assert_eq!(ov_res.runtime.profile, RuntimeProfile::AeneasCore);
+        assert_eq!(ov_res.specs, vec![dir.path().join("proofs/Override.lean")]);
+        assert_eq!(ov_res.features, vec!["cli_feat"]);
+        assert_eq!(ov_res.cfg, vec!["cli_cfg"]);
+        assert!(ov_res.no_default_features && ov_res.require_lockfile);
+        assert_eq!(ov_res.hax_timeout_secs, 99);
+        assert_eq!(ov_res.lean_timeout_secs, 77);
+
+        // Missing candidate contract with baseline produces candidate_config_error instead of bailing.
+        let mut missing_cand = empty_verify_args();
+        missing_cand.baseline_contract = Some(contract_path.clone());
+        missing_cand.contract = Some(dir.path().join("proofs/deleted.toml"));
+        let mc = resolve_verify_config(&missing_cand, dir.path()).unwrap();
+        assert!(mc
+            .candidate_config_error
+            .as_deref()
+            .unwrap()
+            .contains("candidate formal contract not found"));
+
+        // Missing candidate lean-formal.toml with baseline produces candidate_config_error.
+        let mut missing_cfg = empty_verify_args();
+        missing_cfg.baseline_contract = Some(contract_path);
+        missing_cfg.config = Some(dir.path().join(".harness-gate/missing.toml"));
+        let mcfg = resolve_verify_config(&missing_cfg, dir.path()).unwrap();
+        assert!(mcfg
+            .candidate_config_error
+            .as_deref()
+            .unwrap()
+            .contains("deleted or missing"));
+
+        // Strict mode without contract fails closed.
+        let mut no_contract = empty_verify_args();
+        no_contract.mode = Some(VerificationMode::Strict);
+        assert!(resolve_verify_config(&no_contract, dir.path())
+            .unwrap_err()
+            .to_string()
+            .contains("requires a protected formal contract"));
+    }
+
+    #[test]
+    fn lightweight_cli_overrides_and_missing_specs_error() {
+        let dir = tempdir().unwrap();
+        let mut args = empty_verify_args();
+        args.specs = vec![PathBuf::from("proofs/S.lean")];
+        args.features = vec!["f1".into()];
+        args.cfgs = vec!["c1".into()];
+        args.extract_defs = vec!["foo".into()];
+        let cfg = resolve_verify_config(&args, dir.path()).unwrap();
+        assert_eq!(cfg.features, vec!["f1"]);
+        assert_eq!(cfg.cfg, vec!["c1"]);
+        assert_eq!(cfg.extract_defs, vec!["foo"]);
+
+        let missing_specs = empty_verify_args();
+        assert!(resolve_verify_config(&missing_specs, dir.path()).is_err());
     }
 }

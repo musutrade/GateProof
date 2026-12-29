@@ -407,3 +407,138 @@ fn baseline_blocks_features_no_default_features_cfg_and_require_lockfile_tamperi
         .any(|v| v.contains("`no_default_features`")));
     assert!(cli_audit.violations.iter().any(|v| v.contains("`cfg`")));
 }
+
+#[test]
+fn validate_waiver_runtime_and_rfc3339_edge_cases() {
+    let valid_waiver = FunctionWaiver {
+        function: "demo::f".into(),
+        owner: "alice".into(),
+        approved_by: "bob".into(),
+        reason: "planned proof".into(),
+        expires_at: "2030-06-15T12:00:00+02:00".into(),
+    };
+    assert!(validate_waiver_runtime(&valid_waiver, 1_700_000_000).is_none());
+
+    let missing_fields = FunctionWaiver {
+        owner: "  ".into(),
+        ..valid_waiver.clone()
+    };
+    assert!(validate_waiver_runtime(&missing_fields, 0)
+        .unwrap()
+        .contains("missing required"));
+
+    let self_approved = FunctionWaiver {
+        approved_by: "alice".into(),
+        ..valid_waiver.clone()
+    };
+    assert!(validate_waiver_runtime(&self_approved, 0)
+        .unwrap()
+        .contains("self-approved"));
+
+    let bad_ts = FunctionWaiver {
+        expires_at: "not-a-timestamp".into(),
+        ..valid_waiver.clone()
+    };
+    assert!(validate_waiver_runtime(&bad_ts, 0)
+        .unwrap()
+        .contains("invalid RFC3339"));
+
+    let expired = FunctionWaiver {
+        expires_at: "2020-02-29T00:00:00Z".into(),
+        ..valid_waiver
+    };
+    assert!(validate_waiver_runtime(&expired, 1_700_000_000)
+        .unwrap()
+        .contains("expired"));
+
+    // Leap year, non-leap year, 30-day month, fractional seconds, timezone offsets & errors.
+    assert!(parse_rfc3339_unix_secs("2024-02-29T23:59:59.500z").is_ok());
+    assert!(parse_rfc3339_unix_secs("2000-02-29T00:00:00-05:30").is_ok());
+    assert!(parse_rfc3339_unix_secs("2023-02-29T00:00:00Z").is_err());
+    assert!(parse_rfc3339_unix_secs("1900-02-29T00:00:00Z").is_err());
+    assert!(parse_rfc3339_unix_secs("2024-04-30T10:00:00+08:00").is_ok());
+    assert!(parse_rfc3339_unix_secs("2024-04-31T10:00:00Z").is_err());
+    assert!(parse_rfc3339_unix_secs("2024-01-01 00:00:00Z").is_err());
+    assert!(parse_rfc3339_unix_secs("2024-01-01T00:00:00.Z").is_err());
+    assert!(parse_rfc3339_unix_secs("2024-01-01T00:00:00*01:00").is_err());
+    assert!(parse_rfc3339_unix_secs("2024-01-01T00:00:00+24:00").is_err());
+    assert!(parse_rfc3339_unix_secs("2024-01-01T00:00:00+0100").is_err());
+    assert_eq!(days_in_month(2024, 13), 0);
+}
+
+#[test]
+fn load_contract_rejects_bad_version_and_lightweight_mode() {
+    let dir = tempdir().unwrap();
+    let p = write_sample_contract(dir.path(), "strict", "");
+    let raw = fs::read_to_string(&p).unwrap();
+
+    let v2 = dir.path().join("proofs/v2.toml");
+    fs::write(&v2, raw.replace("version = 1", "version = 2")).unwrap();
+    assert!(load_formal_contract(&v2)
+        .unwrap_err()
+        .to_string()
+        .contains("unsupported formal contract version"));
+
+    let lw = dir.path().join("proofs/lw.toml");
+    fs::write(
+        &lw,
+        raw.replace("mode = \"strict\"", "mode = \"lightweight\""),
+    )
+    .unwrap();
+    assert!(load_formal_contract(&lw)
+        .unwrap_err()
+        .to_string()
+        .contains("must declare mode"));
+}
+
+#[test]
+fn baseline_detects_deleted_theorem_obligation_scope_and_helper_changes() {
+    let base_dir = tempdir().unwrap();
+    let base_p = write_sample_contract(
+        base_dir.path(),
+        "strict",
+        "\n[[theorems]]\nname = \"thm_b\"\nstatement = \"theorem thm_b : True\"\n",
+    );
+    let base = load_formal_contract(&base_p).unwrap();
+
+    // Candidate modifies theorem statement, drops thm_b, drops obligation, modifies helper and extraction scope.
+    let mut cand = base.clone();
+    cand.theorems.retain(|t| t.name != "thm_b");
+    cand.theorems[0].statement = "theorem ready_ok : False".into();
+    cand.obligations.clear();
+    cand.extract_defs.push("only_one".into());
+    cand.helpers[0].content = "-- tampered helper\n".into();
+
+    let audit = verify_against_baseline(&base, cand.mode, Some(&cand));
+    assert!(!audit.passed);
+    let joined = audit.violations.join("\n");
+    assert!(joined.contains("deleted from candidate"), "{joined}");
+    assert!(
+        joined.contains("statement or open_namespaces modified"),
+        "{joined}"
+    );
+    assert!(joined.contains("obligation for function"), "{joined}");
+    assert!(joined.contains("extraction scope"), "{joined}");
+    assert!(
+        joined.contains("helper `proofs/Helpers.lean` modified"),
+        "{joined}"
+    );
+
+    // Candidate removes a single theorem mapping from an obligation that remains present.
+    let mut base2 = base.clone();
+    base2
+        .obligations
+        .insert("demo::f".into(), vec!["ready_ok".into(), "thm_b".into()]);
+    let mut cand2 = base2.clone();
+    cand2
+        .obligations
+        .insert("demo::f".into(), vec!["ready_ok".into()]);
+    cand2.helpers.clear();
+    let audit2 = verify_against_baseline(&base2, cand2.mode, Some(&cand2));
+    let joined2 = audit2.violations.join("\n");
+    assert!(
+        joined2.contains("theorem mapping `demo::f` -> `thm_b` removed"),
+        "{joined2}"
+    );
+    assert!(joined2.contains("`helpers` removed"), "{joined2}");
+}

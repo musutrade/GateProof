@@ -473,4 +473,73 @@ mod tests {
         }
         panic!("grandchild process {raw_pid} survived process-group timeout cleanup");
     }
+
+    #[test]
+    fn tail_chars_handles_short_ascii_and_multibyte_boundaries() {
+        assert_eq!(tail_chars("hello", 10), "hello");
+        assert_eq!(tail_chars("hello", 5), "hello");
+        assert_eq!(tail_chars("abcdef", 3), "def");
+        // "a😀b" is 1 + 4 + 1 = 6 bytes; slicing last 3 bytes lands inside '😀' and advances to 'b'.
+        assert_eq!(tail_chars("a😀b", 3), "b");
+        assert_eq!(tail_chars("a😀b", 5), "😀b");
+    }
+
+    #[test]
+    fn require_exit_zero_checks_timeout_and_exit_code() {
+        let ok_out = CommandOutput {
+            exit_code: 0,
+            stdout: "ok".to_string(),
+            stderr: String::new(),
+            timed_out: false,
+        };
+        assert!(require_exit_zero(&ok_out, "step").is_ok());
+
+        let timeout_out = CommandOutput {
+            exit_code: -1,
+            stdout: String::new(),
+            stderr: String::new(),
+            timed_out: true,
+        };
+        let err = require_exit_zero(&timeout_out, "step").unwrap_err();
+        assert!(err.to_string().contains("timed out"));
+
+        let fail_out = CommandOutput {
+            exit_code: 7,
+            stdout: String::new(),
+            stderr: "boom".to_string(),
+            timed_out: false,
+        };
+        let err = require_exit_zero(&fail_out, "step").unwrap_err();
+        assert!(err.to_string().contains("exited with code 7"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn link_isolated_hax_tools_handles_create_idempotent_replace_and_non_symlink() {
+        let dir = tempfile::tempdir().unwrap();
+        let iso_cache = dir.path().join("iso_cache");
+        let tools_a = dir.path().join("tools_a");
+        let tools_b = dir.path().join("tools_b");
+        fs::create_dir_all(&iso_cache).unwrap();
+        fs::create_dir_all(&tools_a).unwrap();
+        fs::create_dir_all(&tools_b).unwrap();
+
+        link_isolated_hax_tools(&iso_cache, &tools_a).unwrap();
+        let link_path = iso_cache.join("hax").join("tools");
+        assert_eq!(fs::read_link(&link_path).unwrap(), tools_a);
+
+        // Idempotent when already pointing to the same target.
+        link_isolated_hax_tools(&iso_cache, &tools_a).unwrap();
+        assert_eq!(fs::read_link(&link_path).unwrap(), tools_a);
+
+        // Replaces symlink when pointing to a different target.
+        link_isolated_hax_tools(&iso_cache, &tools_b).unwrap();
+        assert_eq!(fs::read_link(&link_path).unwrap(), tools_b);
+
+        // Fails closed when a non-symlink occupies the path.
+        fs::remove_file(&link_path).unwrap();
+        fs::create_dir_all(&link_path).unwrap();
+        let err = link_isolated_hax_tools(&iso_cache, &tools_a).unwrap_err();
+        assert!(err.to_string().contains("unexpected non-symlink"));
+    }
 }

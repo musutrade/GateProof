@@ -100,6 +100,16 @@ pub(super) fn insert_xdg_data_and_rustup_env(
     args: &ToolchainArgs,
     map: &mut BTreeMap<String, String>,
 ) {
+    insert_xdg_data_env(args, map);
+    if let Some(home) = env::var_os("HOME").and_then(|v| v.into_string().ok()) {
+        if !home.is_empty() {
+            map.insert("HOME".to_string(), home);
+        }
+    }
+    insert_rustup_env(args, map);
+}
+
+fn insert_xdg_data_env(args: &ToolchainArgs, map: &mut BTreeMap<String, String>) {
     if let Some(root) = &args.tools_dir {
         let data = root.join("data");
         if data.is_dir() && env::var_os("XDG_DATA_HOME").is_none() {
@@ -112,11 +122,9 @@ pub(super) fn insert_xdg_data_and_rustup_env(
     if let Some(s) = env::var_os("XDG_DATA_HOME").and_then(|v| v.into_string().ok()) {
         map.entry("XDG_DATA_HOME".to_string()).or_insert(s);
     }
-    if let Some(home) = env::var_os("HOME").and_then(|v| v.into_string().ok()) {
-        if !home.is_empty() {
-            map.insert("HOME".to_string(), home);
-        }
-    }
+}
+
+fn insert_rustup_env(args: &ToolchainArgs, map: &mut BTreeMap<String, String>) {
     if let Some(rustup_home) = resolve_rustup_home(args) {
         map.insert(
             "RUSTUP_HOME".to_string(),
@@ -214,6 +222,44 @@ pub fn run_doctor_with_inspection(
     mode: VerificationMode,
     runtime_cfg: &ResolvedRuntimeConfig,
 ) -> (DoctorReport, RuntimeBundleInspection) {
+    let effective_rt = resolve_effective_runtime_cfg(toolchain, runtime_cfg);
+    let mut tools = probe_required_tools(toolchain, mode, &effective_rt);
+    let host_versions = host_versions_from_tools(&tools);
+    let mut inspection = inspect_and_probe_runtime(
+        &effective_rt,
+        &crate::runtime::RuntimeProbeContext {
+            lean_bin: toolchain.lean.as_deref(),
+            bwrap_bin: toolchain.bwrap.as_deref(),
+            env_map: &toolchain.env,
+            tools_dir: toolchain.tools_dir.as_deref(),
+            host_versions: &host_versions,
+            mode,
+            probed_tools: &tools,
+        },
+    );
+    apply_toolchain_conflicts(&mut tools, &toolchain.conflicts, &mut inspection);
+
+    let tools_ok = tools.iter().all(|t| t.found && t.error.is_none());
+    let healthy = tools_ok && inspection.report.healthy && toolchain.conflicts.is_empty();
+    let toolchain_digest_sha256 = compute_toolchain_digest(&tools);
+
+    let report = DoctorReport {
+        schema: "gateprobes-rust-lean-doctor/v1".to_string(),
+        mode,
+        runtime_profile: effective_rt.profile,
+        healthy,
+        toolchain_digest_sha256,
+        tool_lock_sha256: effective_rt.tool_lock_sha256,
+        tools,
+        runtime: Some(inspection.report.clone()),
+    };
+    (report, inspection)
+}
+
+fn resolve_effective_runtime_cfg(
+    toolchain: &ResolvedToolchain,
+    runtime_cfg: &ResolvedRuntimeConfig,
+) -> ResolvedRuntimeConfig {
     let mut effective_rt = runtime_cfg.clone();
     if effective_rt.bundle_dir.is_none() {
         effective_rt.bundle_dir = toolchain.runtime_bundle.clone();
@@ -224,7 +270,14 @@ pub fn run_doctor_with_inspection(
             effective_rt.tool_lock_sha256 = sha256_file_opt(p);
         }
     }
+    effective_rt
+}
 
+fn probe_required_tools(
+    toolchain: &ResolvedToolchain,
+    mode: VerificationMode,
+    effective_rt: &ResolvedRuntimeConfig,
+) -> Vec<ToolStatus> {
     let mut tools = vec![
         probe_tool("cargo", toolchain.cargo.as_deref(), &toolchain.cargo_env),
         probe_tool("rustc", toolchain.rustc.as_deref(), &toolchain.cargo_env),
@@ -256,8 +309,11 @@ pub fn run_doctor_with_inspection(
     {
         tools.push(probe_nanoda(toolchain.nanoda.as_deref(), &toolchain.env));
     }
+    tools
+}
 
-    let host_versions = HostToolVersions {
+fn host_versions_from_tools(tools: &[ToolStatus]) -> HostToolVersions<'_> {
+    HostToolVersions {
         lean_version: tools
             .iter()
             .find(|t| t.name == "lean")
@@ -266,36 +322,7 @@ pub fn run_doctor_with_inspection(
             .iter()
             .find(|t| t.name == "lake")
             .and_then(|t| t.version.as_deref()),
-    };
-    let mut inspection = inspect_and_probe_runtime(
-        &effective_rt,
-        &crate::runtime::RuntimeProbeContext {
-            lean_bin: toolchain.lean.as_deref(),
-            bwrap_bin: toolchain.bwrap.as_deref(),
-            env_map: &toolchain.env,
-            tools_dir: toolchain.tools_dir.as_deref(),
-            host_versions: &host_versions,
-            mode,
-            probed_tools: &tools,
-        },
-    );
-    apply_toolchain_conflicts(&mut tools, &toolchain.conflicts, &mut inspection);
-
-    let tools_ok = tools.iter().all(|t| t.found && t.error.is_none());
-    let healthy = tools_ok && inspection.report.healthy && toolchain.conflicts.is_empty();
-    let toolchain_digest_sha256 = compute_toolchain_digest(&tools);
-
-    let report = DoctorReport {
-        schema: "gateprobes-rust-lean-doctor/v1".to_string(),
-        mode,
-        runtime_profile: effective_rt.profile,
-        healthy,
-        toolchain_digest_sha256,
-        tool_lock_sha256: effective_rt.tool_lock_sha256,
-        tools,
-        runtime: Some(inspection.report.clone()),
-    };
-    (report, inspection)
+    }
 }
 
 pub(super) fn apply_toolchain_conflicts(
@@ -391,6 +418,14 @@ pub(super) fn probe_bwrap(path: Option<&Path>, env: &BTreeMap<String, String>) -
     let Some(bin) = path else {
         return status;
     };
+    run_bwrap_smoke_test(bin, env, status)
+}
+
+pub(super) fn run_bwrap_smoke_test(
+    bin: &Path,
+    env: &BTreeMap<String, String>,
+    status: ToolStatus,
+) -> ToolStatus {
     let args = vec![
         "--ro-bind".to_string(),
         "/".to_string(),
@@ -422,26 +457,25 @@ pub(super) fn probe_nanoda(path: Option<&Path>, env: &BTreeMap<String, String>) 
     };
     let args = vec!["--help".to_string()];
     match run_with_timeout(bin, &args, None, env, DOCTOR_TIMEOUT_SECS) {
-        Ok(out) if !out.timed_out && out.exit_code == 0 => {
-            let first = out
-                .combined()
-                .lines()
-                .map(str::trim)
-                .find(|l| !l.is_empty())
-                .unwrap_or("nanoda_bin")
-                .to_string();
-            ToolStatus {
-                name: "nanoda_bin".to_string(),
-                found: true,
-                path: Some(bin.display().to_string()),
-                version: Some(first),
-                sha256: sha256_file_opt(bin),
-                error: None,
-            }
-        }
+        Ok(out) if !out.timed_out && out.exit_code == 0 => ToolStatus {
+            name: "nanoda_bin".to_string(),
+            found: true,
+            path: Some(bin.display().to_string()),
+            version: Some(first_non_empty_line(&out.combined(), "nanoda_bin")),
+            sha256: sha256_file_opt(bin),
+            error: None,
+        },
         Ok(out) => failed_probe("nanoda_bin", bin, "--help", out.exit_code, &out.combined()),
         Err(err) => spawn_error_probe("nanoda_bin", bin, &err.to_string()),
     }
+}
+
+fn first_non_empty_line(text: &str, fallback: &str) -> String {
+    text.lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .unwrap_or(fallback)
+        .to_string()
 }
 
 pub(super) fn missing_tool(name: &str) -> ToolStatus {
