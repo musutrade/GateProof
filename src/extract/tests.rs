@@ -1021,6 +1021,122 @@ fn build_hax_args_enforces_offline_flag() {
     let args = build_hax_args(&cfg);
     assert_eq!(args.first().map(String::as_str), Some("--offline"));
     assert_eq!(args.get(1).map(String::as_str), Some("hax"));
+    assert!(args.iter().any(|a| a == "--aeneas-args=-emit-json"));
+    assert_eq!(ensure_emit_json_aeneas_args(None), "-emit-json");
+    assert_eq!(
+        ensure_emit_json_aeneas_args(Some("-split-files")),
+        "-split-files -emit-json"
+    );
+    assert_eq!(
+        ensure_emit_json_aeneas_args(Some("-split-files -emit-json")),
+        "-split-files -emit-json"
+    );
+}
+
+#[test]
+fn load_target_translation_json_handles_valid_missing_malformed_and_ambiguous() {
+    let dir = tempfile::tempdir().unwrap();
+    let crate_dir = dir.path().join("crate");
+    let lean_root = crate_dir.join("proofs/lean");
+    fs::create_dir_all(&lean_root).unwrap();
+    let iso = IsolatedWorkspace {
+        _temp: tempfile::tempdir().unwrap(),
+        temp_parent_dir: PathBuf::from("/tmp"),
+        source_workspace_root: dir.path().to_path_buf(),
+        source_crate_dir: crate_dir.clone(),
+        workspace_root: dir.path().to_path_buf(),
+        crate_dir: crate_dir.clone(),
+        target_dir: dir.path().join("target"),
+        crate_name: "demo".to_string(),
+        crate_ident: "demo".to_string(),
+        crate_rel_dir: String::new(),
+        manifest_sha256: "0".repeat(64),
+        cargo_lock_sha256: None,
+        rust_sources_sha256: BTreeMap::new(),
+        is_workspace: false,
+        packages: Vec::new(),
+        extract_deps: Vec::new(),
+        target_has_default_feature: true,
+        target_resolved_features: Vec::new(),
+        resolved_features_by_pkg: BTreeMap::new(),
+        validated_cfgs: Vec::new(),
+    };
+    let mut cfg = ResolvedVerifyConfig {
+        mode: crate::cli::VerificationMode::Critical,
+        base_dir: dir.path().to_path_buf(),
+        manifest: crate_dir.join("Cargo.toml"),
+        package: None,
+        features: Vec::new(),
+        no_default_features: false,
+        cfg: Vec::new(),
+        require_lockfile: false,
+        include_namespaces: None,
+        charon_args: None,
+        aeneas_args: None,
+        prelude: None,
+        helpers: Vec::new(),
+        specs: Vec::new(),
+        required_theorems: Vec::new(),
+        allowed_axioms: BTreeSet::new(),
+        keep_trait_impls: false,
+        extract_defs: Vec::new(),
+        hax_timeout_secs: 60,
+        lean_timeout_secs: 60,
+        runtime: crate::runtime::ResolvedRuntimeConfig::default(),
+        contract: None,
+        baseline_contract: None,
+        require_baseline: false,
+        candidate_config_error: None,
+    };
+
+    // Missing when not required -> Ok(None).
+    let (tj, err, _) = load_target_translation_json(&iso, "demo", &cfg);
+    assert!(tj.is_none() && err.is_none());
+
+    // Valid translation.json -> Ok(Some).
+    let valid_json = serde_json::json!({
+        "aeneas_version": "build-cfd79c8",
+        "charon_version": "0.1.333",
+        "crate": "demo",
+        "functions": [], "types": [], "globals": [], "trait_decls": [], "trait_impls": []
+    });
+    fs::write(
+        lean_root.join("translation.json"),
+        serde_json::to_vec(&valid_json).unwrap(),
+    )
+    .unwrap();
+    let (tj_ok, err_ok, _) = load_target_translation_json(&iso, "demo", &cfg);
+    assert!(tj_ok.is_some() && err_ok.is_none());
+
+    // Malformed translation.json -> fail closed!
+    fs::write(lean_root.join("translation.json"), b"{bad").unwrap();
+    let (tj_bad, err_bad, diags_bad) = load_target_translation_json(&iso, "demo", &cfg);
+    assert!(tj_bad.is_none() && err_bad.is_some() && diags_bad.len() == 1);
+
+    // Ambiguous two translation.json files -> fail closed!
+    fs::create_dir_all(lean_root.join("sub")).unwrap();
+    fs::write(lean_root.join("sub/translation.json"), b"{}").unwrap();
+    let (_, err_amb, _) = load_target_translation_json(&iso, "demo", &cfg);
+    assert!(err_amb.unwrap().contains("discovery failed"));
+
+    // Missing when callsite_policy.enabled = true -> fail closed!
+    fs::remove_file(lean_root.join("translation.json")).unwrap();
+    fs::remove_file(lean_root.join("sub/translation.json")).unwrap();
+    fs::create_dir_all(dir.path().join("proofs")).unwrap();
+    fs::write(
+        dir.path().join("proofs/S.lean"),
+        "theorem t : True := trivial\n",
+    )
+    .unwrap();
+    let cpath = dir.path().join("proofs/c.toml");
+    fs::write(
+        &cpath,
+        "version = 1\nmode = \"strict\"\n[lean]\nspecs = [\"proofs/S.lean\"]\n[callsite_policy]\nenabled = true\n[[theorems]]\nname = \"t\"\nstatement = \"theorem t : True\"\n",
+    )
+    .unwrap();
+    cfg.contract = Some(crate::contract::load_formal_contract(&cpath).unwrap());
+    let (_, err_req, _) = load_target_translation_json(&iso, "demo", &cfg);
+    assert!(err_req.unwrap().contains("missing required"));
 }
 
 #[test]
@@ -3487,6 +3603,9 @@ fn g4_cache_key_6dim_invalidation_atomic_publish_tamper_and_concurrency() {
             native_clamp_adapter_sha256: None,
             retained_cargo_env: BTreeMap::new(),
             isolated_temp_parent: "/tmp",
+            emit_translation_json: true,
+            translation_json_schema_version: crate::callsite::TRANSLATION_JSON_SCHEMA_VERSION,
+            locked_aeneas_version: None,
         }
         .compute_key()
         .unwrap()
@@ -4168,6 +4287,9 @@ fn g4_rework2_isolated_env_decouples_home_xdg_and_binds_retained_vars_in_extract
             native_clamp_adapter_sha256: None,
             retained_cargo_env: canonical_retained_cargo_env(env_map),
             isolated_temp_parent: "/tmp",
+            emit_translation_json: true,
+            translation_json_schema_version: crate::callsite::TRANSLATION_JSON_SCHEMA_VERSION,
+            locked_aeneas_version: None,
         }
         .compute_key()
         .unwrap()
@@ -4370,6 +4492,9 @@ fn g4_rework3_extract_key_binds_isolated_temp_parent() {
             native_clamp_adapter_sha256: None,
             retained_cargo_env: BTreeMap::new(),
             isolated_temp_parent: temp_parent,
+            emit_translation_json: true,
+            translation_json_schema_version: crate::callsite::TRANSLATION_JSON_SCHEMA_VERSION,
+            locked_aeneas_version: None,
         }
         .compute_key()
         .unwrap()

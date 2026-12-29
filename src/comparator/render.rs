@@ -242,6 +242,9 @@ pub(super) fn evaluate_comparator_output_with_build(
         static_diagnostics: Vec::new(),
         model_cache_report: CacheLayerReport::disabled(),
         cache_integrity_error: None,
+        submodule_layout: None,
+        solution_compile_output: String::new(),
+        solution_sources: Vec::new(),
     }
 }
 

@@ -3,6 +3,9 @@ use crate::cache::{
     lookup_model_cache, store_model_cache, CacheIntegrityError, CacheLayerReport,
     CacheStoreOutcome, ModelCacheKeyInput, ModelCacheLookup, MODEL_CACHE_SCHEMA,
 };
+use crate::callsite::{
+    plan_lean_submodule_layout, render_submodule_files, LeanSubmoduleLayout, RenderedSubmoduleSet,
+};
 use crate::cli::VerificationMode;
 use crate::contract::ResolvedContract;
 use crate::diagnostics::{
@@ -81,6 +84,9 @@ pub struct ComparatorOutcome {
     pub static_diagnostics: Vec<StructuredDiagnostic>,
     pub model_cache_report: CacheLayerReport,
     pub cache_integrity_error: Option<CacheIntegrityError>,
+    pub submodule_layout: Option<LeanSubmoduleLayout>,
+    pub solution_compile_output: String,
+    pub solution_sources: Vec<(String, String)>,
 }
 
 #[derive(Debug, Clone)]
@@ -127,6 +133,8 @@ struct PreparedJudgeSources {
     model_lean_sha256: String,
     challenge_lean: String,
     solution_lean: String,
+    submodules: Option<RenderedSubmoduleSet>,
+    solution_sources: Vec<(String, String)>,
 }
 
 fn resolve_comparator_tools(toolchain: &ResolvedToolchain) -> Result<ComparatorTools<'_>> {
@@ -168,8 +176,8 @@ fn prepare_judge_sources(
         .iter()
         .map(|h| h.content.as_str())
         .collect();
-    let solution_lean = render_solution_module_for_profile(input.spec_texts, input.runtime_profile);
-    let mut static_diags = collect_user_compat_injection_diags(input, &solution_lean);
+    let (solution_lean, submodules, solution_sources) = build_solution_sources(input);
+    let mut static_diags = collect_user_compat_injection_diags(input, &solution_sources);
     let model_lean = assemble_model_lean_with_adapter(
         input.prelude_text,
         input.crate_ns,
@@ -191,11 +199,13 @@ fn prepare_judge_sources(
         &model_lean,
         DiagnosticStage::Assemble,
     ));
-    static_diags.extend(detect_forbidden_lean_constructs(
-        "Solution.lean",
-        &solution_lean,
-        DiagnosticStage::Lean,
-    ));
+    for (file_label, content) in &solution_sources {
+        static_diags.extend(detect_forbidden_lean_constructs(
+            file_label,
+            content,
+            DiagnosticStage::Lean,
+        ));
+    }
     if !static_diags.is_empty() {
         return Err(Box::new(static_rejection_outcome(
             input,
@@ -208,7 +218,79 @@ fn prepare_judge_sources(
         model_lean_sha256,
         challenge_lean,
         solution_lean,
+        submodules,
+        solution_sources,
     })
+}
+
+fn build_solution_sources(
+    input: &ComparatorInput<'_>,
+) -> (String, Option<RenderedSubmoduleSet>, Vec<(String, String)>) {
+    let use_submodules =
+        !input.contract.spec_modules.is_empty() || input.contract.callsite_policy.submodule_layout;
+    if use_submodules {
+        if let Some(rendered) = build_rendered_submodules(input) {
+            let mut sources = rendered.submodule_files.clone();
+            sources.push((
+                "Solution.lean".to_string(),
+                rendered.root_solution_lean.clone(),
+            ));
+            return (rendered.root_solution_lean.clone(), Some(rendered), sources);
+        }
+    }
+    let flat = render_solution_module_for_profile(input.spec_texts, input.runtime_profile);
+    let sources = vec![("Solution.lean".to_string(), flat.clone())];
+    (flat, None, sources)
+}
+
+fn build_rendered_submodules(input: &ComparatorInput<'_>) -> Option<RenderedSubmoduleSet> {
+    let stems: Vec<String> = input
+        .contract
+        .specs
+        .iter()
+        .enumerate()
+        .map(|(idx, p)| {
+            p.file_stem()
+                .and_then(|s| s.to_str())
+                .map(str::to_string)
+                .unwrap_or_else(|| format!("Spec{idx}"))
+        })
+        .collect();
+    let layout = plan_lean_submodule_layout(
+        &input.contract.spec_modules,
+        &stems,
+        &input.contract.callsites,
+        None,
+    )
+    .ok()?;
+    let unit_bodies = collect_submodule_bodies(input, &layout)?;
+    render_submodule_files(layout, &unit_bodies, input.runtime_profile).ok()
+}
+
+fn collect_submodule_bodies(
+    input: &ComparatorInput<'_>,
+    layout: &LeanSubmoduleLayout,
+) -> Option<Vec<String>> {
+    if input.contract.spec_modules.is_empty() {
+        return (input.spec_texts.len() == layout.modules.len()).then(|| input.spec_texts.to_vec());
+    }
+    let by_mod_name: BTreeMap<String, &crate::callsite::SpecModuleDecl> = input
+        .contract
+        .spec_modules
+        .iter()
+        .map(|m| (format!("Solution.{}", m.name), m))
+        .collect();
+    let mut bodies = Vec::with_capacity(layout.modules.len());
+    for unit in &layout.modules {
+        let decl = by_mod_name.get(&unit.module_name)?;
+        let abs = if decl.file.is_absolute() {
+            decl.file.clone()
+        } else {
+            input.contract.base_dir.join(&decl.file)
+        };
+        bodies.push(fs::read_to_string(&abs).ok()?);
+    }
+    Some(bodies)
 }
 
 fn create_judge_tempdir(workspace_dir: &Path) -> Result<tempfile::TempDir> {
@@ -228,7 +310,7 @@ fn execute_lake_comparator_step(
     lake: &Path,
     judge_dir: &Path,
     build: SandboxBuildOutput,
-    model_lean_sha256: String,
+    prepared: &PreparedJudgeSources,
 ) -> Result<ComparatorOutcome> {
     let cmp_args = vec![
         "comparator".to_string(),
@@ -256,9 +338,12 @@ fn execute_lake_comparator_step(
         contract: input.contract,
         mode: input.mode,
         runtime_profile: input.runtime_profile,
-        model_lean_sha256,
+        model_lean_sha256: prepared.model_lean_sha256.clone(),
     });
     outcome.model_cache_report = build.model_cache_report;
+    outcome.submodule_layout = prepared.submodules.as_ref().map(|s| s.layout.clone());
+    outcome.solution_compile_output = build.solution_compile_output;
+    outcome.solution_sources = prepared.solution_sources.clone();
     Ok(outcome)
 }
 
@@ -277,13 +362,28 @@ fn setup_judge_directory(
         input.contract,
         input.mode,
     )?;
+    if let Some(ref subs) = prepared.submodules {
+        write_submodule_files(judge_dir, subs)?;
+    }
     Ok(judge_temp)
+}
+
+fn write_submodule_files(judge_dir: &Path, subs: &RenderedSubmoduleSet) -> Result<()> {
+    fs::create_dir_all(judge_dir.join("out/Solution"))?;
+    for (rel_path, content) in &subs.submodule_files {
+        let full = judge_dir.join(rel_path);
+        if let Some(parent) = full.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        fs::write(&full, content)?;
+    }
+    Ok(())
 }
 
 fn evaluate_failed_sandbox_build(
     input: &ComparatorInput<'_>,
     build: SandboxBuildOutput,
-    model_lean_sha256: String,
+    prepared: &PreparedJudgeSources,
 ) -> ComparatorOutcome {
     let mut outcome = evaluate_comparator_output_with_build(ComparatorEvalInput {
         diagnostic_output: build.output,
@@ -294,9 +394,12 @@ fn evaluate_failed_sandbox_build(
         contract: input.contract,
         mode: input.mode,
         runtime_profile: input.runtime_profile,
-        model_lean_sha256,
+        model_lean_sha256: prepared.model_lean_sha256.clone(),
     });
     outcome.model_cache_report = build.model_cache_report;
+    outcome.submodule_layout = prepared.submodules.as_ref().map(|s| s.layout.clone());
+    outcome.solution_compile_output = build.solution_compile_output;
+    outcome.solution_sources = prepared.solution_sources.clone();
     outcome
 }
 
@@ -335,6 +438,7 @@ pub fn run_lake_comparator(input: &ComparatorInput<'_>) -> Result<ComparatorOutc
         runtime_profile: input.runtime_profile,
         model_lean_sha256: &prepared.model_lean_sha256,
         model_cache: input.model_cache.as_ref(),
+        submodule_layout: prepared.submodules.as_ref().map(|s| &s.layout),
     })?;
     if let Some(cache_err) = build.cache_integrity_error {
         return Ok(cache_corruption_outcome(
@@ -345,20 +449,10 @@ pub fn run_lake_comparator(input: &ComparatorInput<'_>) -> Result<ComparatorOutc
         ));
     }
     if !build.build_ok {
-        return Ok(evaluate_failed_sandbox_build(
-            input,
-            build,
-            prepared.model_lean_sha256,
-        ));
+        return Ok(evaluate_failed_sandbox_build(input, build, &prepared));
     }
 
-    execute_lake_comparator_step(
-        input,
-        tools.lake,
-        judge_dir,
-        build,
-        prepared.model_lean_sha256,
-    )
+    execute_lake_comparator_step(input, tools.lake, judge_dir, build, &prepared)
 }
 
 struct SandboxBuildOutput {
@@ -366,13 +460,14 @@ struct SandboxBuildOutput {
     output: CommandOutput,
     fresh_lean_output: String,
     challenge_output: String,
+    solution_compile_output: String,
     model_cache_report: CacheLayerReport,
     cache_integrity_error: Option<CacheIntegrityError>,
 }
 
 fn collect_user_compat_injection_diags(
     input: &ComparatorInput<'_>,
-    assembled_solution_lean: &str,
+    solution_sources: &[(String, String)],
 ) -> Vec<StructuredDiagnostic> {
     let mut diags = Vec::new();
     let mut combined_model_user = String::from(input.prelude_text);
@@ -387,11 +482,13 @@ fn collect_user_compat_injection_diags(
         &combined_model_user,
         DiagnosticStage::Assemble,
     ));
-    diags.extend(detect_user_compat_alias_injection(
-        "Solution.lean",
-        assembled_solution_lean,
-        DiagnosticStage::Lean,
-    ));
+    for (file_label, content) in solution_sources {
+        diags.extend(detect_user_compat_alias_injection(
+            file_label,
+            content,
+            DiagnosticStage::Lean,
+        ));
+    }
     diags
 }
 
@@ -426,6 +523,7 @@ struct SandboxCompileRequest<'a> {
     runtime_profile: RuntimeProfile,
     model_lean_sha256: &'a str,
     model_cache: Option<&'a ModelCacheContext<'a>>,
+    submodule_layout: Option<&'a LeanSubmoduleLayout>,
 }
 
 #[derive(Default)]
@@ -434,6 +532,7 @@ struct SandboxLogAccumulator {
     stderr: String,
     fresh_lean_output: String,
     challenge_output: String,
+    solution_compile_output: String,
 }
 
 impl SandboxLogAccumulator {
@@ -455,6 +554,7 @@ impl SandboxLogAccumulator {
             },
             fresh_lean_output: self.fresh_lean_output,
             challenge_output: self.challenge_output,
+            solution_compile_output: self.solution_compile_output,
             model_cache_report,
             cache_integrity_error,
         }
@@ -493,7 +593,9 @@ fn compile_and_export_in_sandbox(req: SandboxCompileRequest<'_>) -> Result<Sandb
         ));
     }
 
-    if let Some(failed) = compile_challenge_and_solution(req.sandbox, req.lean, &mut logs)? {
+    if let Some(failed) =
+        compile_challenge_and_solution(req.sandbox, req.lean, req.submodule_layout, &mut logs)?
+    {
         return Ok(logs.into_build_output(
             false,
             failed.exit_code,
@@ -523,33 +625,62 @@ fn compile_and_export_in_sandbox(req: SandboxCompileRequest<'_>) -> Result<Sandb
     Ok(logs.into_build_output(true, 0, false, model_cache_report, None))
 }
 
+fn build_challenge_and_solution_targets(
+    submodule_layout: Option<&LeanSubmoduleLayout>,
+) -> Vec<(String, String, bool)> {
+    let mut targets: Vec<(String, String, bool)> = vec![(
+        "Challenge.lean".to_string(),
+        "/tmp/gp-work/out/Challenge.olean".to_string(),
+        true,
+    )];
+    if let Some(layout) = submodule_layout {
+        for unit in &layout.modules {
+            targets.push((
+                unit.source_rel_path.clone(),
+                format!("/tmp/gp-work/{}", unit.olean_rel_path),
+                false,
+            ));
+        }
+    }
+    targets.push((
+        "Solution.lean".to_string(),
+        "/tmp/gp-work/out/Solution.olean".to_string(),
+        false,
+    ));
+    targets
+}
+
+fn record_compile_chunk(is_challenge: bool, out: &CommandOutput, logs: &mut SandboxLogAccumulator) {
+    let fresh_chunk = out.combined();
+    // Strictly isolate `GATE_TYPE_CONSTS` extraction to the controlled `Challenge.lean`
+    // elaboration step so `Solution.lean` or comparator logs can NEVER forge/overwrite it.
+    if is_challenge {
+        logs.challenge_output = fresh_chunk.clone();
+    } else if !fresh_chunk.trim().is_empty() {
+        append_line(&mut logs.solution_compile_output, &fresh_chunk);
+    }
+    if !fresh_chunk.trim().is_empty() {
+        append_line(&mut logs.fresh_lean_output, &fresh_chunk);
+    }
+    append_output(&mut logs.stdout, &mut logs.stderr, out);
+}
+
 fn compile_challenge_and_solution(
     sandbox: &SandboxSpec<'_>,
     lean: &Path,
+    submodule_layout: Option<&LeanSubmoduleLayout>,
     logs: &mut SandboxLogAccumulator,
 ) -> Result<Option<CommandOutput>> {
-    for (src, olean) in [
-        ("Challenge.lean", "/tmp/gp-work/out/Challenge.olean"),
-        ("Solution.lean", "/tmp/gp-work/out/Solution.olean"),
-    ] {
+    for (src, olean, is_challenge) in build_challenge_and_solution_targets(submodule_layout) {
         let args = vec![
             "-R".to_string(),
             ".".to_string(),
             "-o".to_string(),
-            olean.to_string(),
-            src.to_string(),
+            olean,
+            src,
         ];
         let out = run_in_readonly_runtime_sandbox(sandbox, lean, &args, None)?;
-        let fresh_chunk = out.combined();
-        // Strictly isolate `GATE_TYPE_CONSTS` extraction to the controlled `Challenge.lean`
-        // elaboration step so `Solution.lean` or comparator logs can NEVER forge/overwrite it.
-        if src == "Challenge.lean" {
-            logs.challenge_output = fresh_chunk.clone();
-        }
-        if !fresh_chunk.trim().is_empty() {
-            append_line(&mut logs.fresh_lean_output, &fresh_chunk);
-        }
-        append_output(&mut logs.stdout, &mut logs.stderr, &out);
+        record_compile_chunk(is_challenge, &out, logs);
         if out.timed_out || out.exit_code != 0 {
             return Ok(Some(out));
         }

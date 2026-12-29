@@ -2,6 +2,7 @@ use crate::cache::{
     build_extract_crate_slots, lookup_extract_cache, store_extract_cache, CacheIntegrityError,
     CacheLayerReport, CacheStoreOutcome, ExtractCacheLookup,
 };
+use crate::callsite::{find_translation_json, load_and_validate_translation_json, TranslationJson};
 use crate::config::ResolvedVerifyConfig;
 use crate::coverage::{
     derive_site_matches_doc, scan_crate_derive_sites_with_cfg,
@@ -80,6 +81,7 @@ pub struct HaxExtractOnly {
     pub external_def_diagnostics: Vec<StructuredDiagnostic>,
     pub rust_sources_sha256: BTreeMap<String, String>,
     pub native_clamp_audit: Option<NativeClampAuditReport>,
+    pub translation_json: Option<TranslationJson>,
     pub cache_report: CacheLayerReport,
     pub cache_integrity_error: Option<CacheIntegrityError>,
 }
@@ -97,6 +99,7 @@ pub struct ExtractionResult {
     pub external_def_diagnostics: Vec<StructuredDiagnostic>,
     pub rust_sources_sha256: BTreeMap<String, String>,
     pub native_clamp_audit: Option<NativeClampAuditReport>,
+    pub translation_json: Option<TranslationJson>,
     pub cache_report: CacheLayerReport,
     pub cache_integrity_error: Option<CacheIntegrityError>,
 }
@@ -208,6 +211,7 @@ fn empty_extract_result(
         external_def_diagnostics,
         rust_sources_sha256,
         native_clamp_audit: None,
+        translation_json: None,
         cache_report,
         cache_integrity_error,
     }
@@ -639,6 +643,25 @@ fn integrate_assembled_target(
             external_def_diagnostics: clamp_diags,
             rust_sources_sha256: meta.rust_sources_sha256,
             native_clamp_audit,
+            translation_json: None,
+            cache_report: meta.cache_report,
+            cache_integrity_error: None,
+        };
+    }
+    let (translation_json, tj_err, tj_diags) =
+        load_target_translation_json(isolated, &meta.crate_ns, cfg);
+    if let Some(msg) = tj_err {
+        return HaxExtractOnly {
+            extract_output: meta.extract_output,
+            crate_namespace: meta.crate_ns,
+            extracted_lean: None,
+            external_imports: Vec::new(),
+            extracted_decls: Vec::new(),
+            assembly_error: Some(msg),
+            external_def_diagnostics: tj_diags,
+            rust_sources_sha256: meta.rust_sources_sha256,
+            native_clamp_audit,
+            translation_json: None,
             cache_report: meta.cache_report,
             cache_integrity_error: None,
         };
@@ -655,8 +678,66 @@ fn integrate_assembled_target(
         external_def_diagnostics: Vec::new(),
         rust_sources_sha256: meta.rust_sources_sha256,
         native_clamp_audit,
+        translation_json,
         cache_report: meta.cache_report,
         cache_integrity_error: None,
+    }
+}
+
+fn load_target_translation_json(
+    isolated: &IsolatedWorkspace,
+    crate_ns: &str,
+    cfg: &ResolvedVerifyConfig,
+) -> (
+    Option<TranslationJson>,
+    Option<String>,
+    Vec<StructuredDiagnostic>,
+) {
+    let lean_root = isolated.crate_dir.join("proofs").join("lean");
+    let require_translation = cfg
+        .contract
+        .as_ref()
+        .is_some_and(|c| c.callsite_policy.enabled || !c.callsites.is_empty());
+    let path_opt = match find_translation_json(&lean_root) {
+        Ok(p) => p,
+        Err(err) => {
+            let msg = format!("translation.json discovery failed: {err}");
+            return (None, Some(msg.clone()), vec![translation_diag(msg)]);
+        }
+    };
+    let Some(tj_path) = path_opt else {
+        if require_translation {
+            let msg = format!(
+                "missing required Aeneas `-emit-json` translation.json under {}",
+                lean_root.display()
+            );
+            return (None, Some(msg.clone()), vec![translation_diag(msg)]);
+        }
+        return (None, None, Vec::new());
+    };
+    let locked_ver = cfg.runtime.pinned_aeneas_version.as_deref();
+    match load_and_validate_translation_json(
+        &tj_path,
+        crate_ns,
+        &isolated.crate_rel_dir,
+        locked_ver,
+    ) {
+        Ok(parsed) => (Some(parsed), None, Vec::new()),
+        Err(err) => {
+            let msg = format!("fail-closed translation.json validation error: {err}");
+            (None, Some(msg.clone()), vec![translation_diag(msg)])
+        }
+    }
+}
+
+fn translation_diag(message: String) -> StructuredDiagnostic {
+    StructuredDiagnostic {
+        stage: DiagnosticStage::Assemble,
+        category: RootCauseCategory::TranslationJsonError,
+        message,
+        span: None,
+        exit_code: None,
+        symbol: Some("translation.json".to_string()),
     }
 }
 

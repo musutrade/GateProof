@@ -161,6 +161,7 @@ fn extraction_result_without_lean(extracted: HaxExtractOnly) -> ExtractionResult
         external_def_diagnostics: extracted.external_def_diagnostics,
         rust_sources_sha256: extracted.rust_sources_sha256,
         native_clamp_audit: extracted.native_clamp_audit,
+        translation_json: extracted.translation_json,
         cache_report: extracted.cache_report,
         cache_integrity_error: extracted.cache_integrity_error,
     }
@@ -297,6 +298,7 @@ pub fn run_extraction_and_lean_with_cache(
         external_def_diagnostics: extracted.external_def_diagnostics,
         rust_sources_sha256: extracted.rust_sources_sha256,
         native_clamp_audit: extracted.native_clamp_audit,
+        translation_json: extracted.translation_json,
         cache_report: extracted.cache_report,
         cache_integrity_error: extracted.cache_integrity_error,
     })
@@ -344,10 +346,17 @@ pub(super) fn build_hax_args_with_extra_features(
     if let Some(charon) = combined_charon {
         args.push(format!("--charon-args={charon}"));
     }
-    if let Some(aeneas) = &cfg.aeneas_args {
-        args.push(format!("--aeneas-args={aeneas}"));
-    }
+    let effective_aeneas = ensure_emit_json_aeneas_args(cfg.aeneas_args.as_deref());
+    args.push(format!("--aeneas-args={effective_aeneas}"));
     args
+}
+
+pub(super) fn ensure_emit_json_aeneas_args(existing: Option<&str>) -> String {
+    match existing.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(raw) if raw.split_whitespace().any(|tok| tok == "-emit-json") => raw.to_string(),
+        Some(raw) => format!("{raw} -emit-json"),
+        None => "-emit-json".to_string(),
+    }
 }
 
 pub(super) fn build_dep_hax_args(dep: &WorkspacePackageCopy) -> Vec<String> {
@@ -361,6 +370,7 @@ pub(super) fn build_dep_hax_args(dep: &WorkspacePackageCopy) -> Vec<String> {
     {
         args.push(format!("--charon-args={extra}"));
     }
+    args.push("--aeneas-args=-emit-json".to_string());
     args
 }
 

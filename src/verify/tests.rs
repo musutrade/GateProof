@@ -702,6 +702,9 @@ fn strict_stages_coverage_diagnostics_prelude_and_lightweight_edge_helpers() {
             enabled: true,
             ..CoverageConfig::default()
         },
+        callsite_policy: crate::callsite::CallsitePolicyConfig::default(),
+        callsites: Vec::new(),
+        spec_modules: Vec::new(),
         theorems: vec![TheoremChallenge {
             name: "t_ok".into(),
             open_namespaces: vec!["demo".into()],
@@ -800,6 +803,7 @@ fn strict_stages_coverage_diagnostics_prelude_and_lightweight_edge_helpers() {
             external_def_diagnostics: Vec::new(),
             rust_sources_sha256: BTreeMap::new(),
             native_clamp_audit: None,
+            translation_json: None,
             cache_report: CacheLayerReport::disabled(),
             cache_integrity_error: None,
         },
@@ -838,6 +842,7 @@ fn strict_stages_coverage_diagnostics_prelude_and_lightweight_edge_helpers() {
             external_def_diagnostics: Vec::new(),
             rust_sources_sha256: BTreeMap::new(),
             native_clamp_audit: None,
+            translation_json: None,
             cache_report: CacheLayerReport::disabled(),
             cache_integrity_error: None,
         },
@@ -848,4 +853,161 @@ fn strict_stages_coverage_diagnostics_prelude_and_lightweight_edge_helpers() {
         .structured_diagnostics
         .iter()
         .any(|d| d.symbol.as_deref() == Some("axiom")));
+}
+
+#[test]
+fn callsite_phase_handles_disabled_missing_inputs_and_eval_violations() {
+    let dir = tempdir().unwrap();
+    fs::create_dir_all(dir.path().join("proofs")).unwrap();
+    fs::write(
+        dir.path().join("proofs/S.lean"),
+        "theorem t : True := trivial\n",
+    )
+    .unwrap();
+    let cpath = dir.path().join("proofs/c.toml");
+    fs::write(
+        &cpath,
+        r#"version = 1
+mode = "critical"
+[lean]
+specs = ["proofs/S.lean"]
+[callsite_policy]
+enabled = false
+[[theorems]]
+name = "t"
+statement = "theorem t : True"
+"#,
+    )
+    .unwrap();
+    let mut contract = crate::contract::load_formal_contract(&cpath).unwrap();
+    let empty_proved = std::collections::BTreeSet::new();
+
+    // Disabled -> empty output.
+    let disabled = run_callsite_phase(&CallsitePhaseInput {
+        isolated_crate_dir: dir.path(),
+        crate_ns: "demo",
+        crate_rel_dir: "",
+        contract: &contract,
+        translation_json: None,
+        extracted_decls: &[],
+        proved_theorems: &empty_proved,
+        runtime_profile: RuntimeProfile::AeneasCore,
+    });
+    assert!(disabled.inventory.is_none() && disabled.errors.is_empty());
+
+    // Enabled without translation.json -> fail closed.
+    contract.callsite_policy.enabled = true;
+    let no_tj = run_callsite_phase(&CallsitePhaseInput {
+        isolated_crate_dir: dir.path(),
+        crate_ns: "demo",
+        crate_rel_dir: "",
+        contract: &contract,
+        translation_json: None,
+        extracted_decls: &[],
+        proved_theorems: &empty_proved,
+        runtime_profile: RuntimeProfile::AeneasCore,
+    });
+    assert!(no_tj.errors[0].contains("translation.json is missing"));
+
+    // Valid translation.json but missing LLBC -> fail closed.
+    let tj = crate::callsite::parse_translation_json(
+        br#"{"aeneas_version":"build-cfd79c8","charon_version":"0.1.333","crate":"demo","functions":[{"def_id":0,"lean_name":"demo.f","extract_name":"demo.f","lean_file":"F.lean","rust_name":"demo::f","is_local":true,"is_opaque":false,"can_fail":false,"can_diverge":false,"is_rec":false}],"types":[],"globals":[],"trait_decls":[],"trait_impls":[]}"#,
+        "demo",
+        "",
+    )
+    .unwrap();
+    let no_llbc = run_callsite_phase(&CallsitePhaseInput {
+        isolated_crate_dir: dir.path(),
+        crate_ns: "demo",
+        crate_rel_dir: "",
+        contract: &contract,
+        translation_json: Some(&tj),
+        extracted_decls: &[],
+        proved_theorems: &empty_proved,
+        runtime_profile: RuntimeProfile::AeneasCore,
+    });
+    assert!(no_llbc.errors[0].contains("LLBC discovery failed"));
+
+    // Malformed LLBC -> walk failed.
+    let llbc_dir = dir.path().join("proofs/lean/llbc");
+    fs::create_dir_all(&llbc_dir).unwrap();
+    fs::write(llbc_dir.join("demo.llbc"), b"{bad").unwrap();
+    let bad_llbc = run_callsite_phase(&CallsitePhaseInput {
+        isolated_crate_dir: dir.path(),
+        crate_ns: "demo",
+        crate_rel_dir: "",
+        contract: &contract,
+        translation_json: Some(&tj),
+        extracted_decls: &[],
+        proved_theorems: &empty_proved,
+        runtime_profile: RuntimeProfile::AeneasCore,
+    });
+    assert!(bad_llbc.errors[0].contains("LLBC walk failed"));
+
+    // Valid LLBC with unregistered callsite & missing spec -> produces diagnostics.
+    fs::write(
+        llbc_dir.join("demo.llbc"),
+        r#"{"charon_version":"0.1.333","has_errors":false,"translated":{"crate_name":"demo","files":[],"type_decls":[],"fun_decls":[{"item_meta":{"is_local":true,"name":[{"Ident":["demo",0]},{"Ident":["f",0]}]},"body":{"Structured":{"locals":{"arg_count":0,"locals":[]},"body":{"statements":[{"id":1,"kind":{"Call":{"call":{"func":{"Dynamic":[]},"args":[]}}}},{"kind":"Return"}]}}}}]}}"#,
+    )
+    .unwrap();
+    let evaluated = run_callsite_phase(&CallsitePhaseInput {
+        isolated_crate_dir: dir.path(),
+        crate_ns: "demo",
+        crate_rel_dir: "",
+        contract: &contract,
+        translation_json: Some(&tj),
+        extracted_decls: &[],
+        proved_theorems: &empty_proved,
+        runtime_profile: RuntimeProfile::AeneasCore,
+    });
+    assert!(evaluated.inventory.is_some());
+    assert!(!evaluated.errors.is_empty());
+
+    // Digest attachment and receipt creation.
+    let tc = discover_toolchain(&ToolchainArgs::default());
+    let (doctor, rt_insp) =
+        run_doctor_with_inspection(&tc, VerificationMode::Critical, &contract.runtime);
+    let mut cfg = ResolvedVerifyConfig {
+        mode: VerificationMode::Critical,
+        base_dir: dir.path().to_path_buf(),
+        manifest: dir.path().join("Cargo.toml"),
+        package: None,
+        features: Vec::new(),
+        no_default_features: false,
+        cfg: Vec::new(),
+        require_lockfile: false,
+        include_namespaces: None,
+        charon_args: None,
+        aeneas_args: None,
+        prelude: None,
+        helpers: Vec::new(),
+        specs: Vec::new(),
+        required_theorems: vec!["t".to_string()],
+        allowed_axioms: contract.allowed_axioms.clone(),
+        keep_trait_impls: false,
+        extract_defs: Vec::new(),
+        hax_timeout_secs: 60,
+        lean_timeout_secs: 60,
+        runtime: contract.runtime.clone(),
+        contract: Some(contract.clone()),
+        baseline_contract: None,
+        require_baseline: false,
+        candidate_config_error: None,
+    };
+    let mut inputs = safe_input_digests(&cfg, &doctor, &rt_insp.report);
+    attach_translation_digests(&mut inputs, Some(&tj), evaluated.inventory.as_ref());
+    assert_eq!(
+        inputs.translation_json_sha256.as_deref(),
+        Some(tj.sha256.as_str())
+    );
+    assert!(inputs.callsite_inventory_sha256.is_some());
+    let receipt = build_verification_receipt(
+        VerificationMode::Critical,
+        RuntimeProfile::AeneasCore,
+        true,
+        &inputs,
+    );
+    assert!(!receipt.report_digest_sha256.is_empty());
+    cfg.mode = VerificationMode::Strict;
+    assert_eq!(cfg.mode, VerificationMode::Strict);
 }

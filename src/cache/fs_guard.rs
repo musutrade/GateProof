@@ -324,6 +324,7 @@ fn build_extract_manifest(
     extract_output: &CommandOutput,
     files: &BTreeMap<String, String>,
 ) -> ExtractCacheManifest {
+    let translation_json_sha256 = collect_translation_json_digests(files);
     ExtractCacheManifest {
         schema: EXTRACT_CACHE_SCHEMA.to_string(),
         cache_key: key.to_string(),
@@ -333,7 +334,26 @@ fn build_extract_manifest(
         stdout: extract_output.stdout.clone(),
         stderr: extract_output.stderr.clone(),
         files: files.clone(),
+        translation_json_schema_version: TRANSLATION_JSON_SCHEMA_VERSION.to_string(),
+        translation_json_sha256,
+        aeneas_version: None,
     }
+}
+
+fn collect_translation_json_digests(files: &BTreeMap<String, String>) -> BTreeMap<String, String> {
+    let mut map = BTreeMap::new();
+    for (rel, sha) in files {
+        if let Some((slot, sub)) = rel.split_once('/') {
+            if is_translation_json_subpath(sub) {
+                map.insert(slot.to_string(), sha.clone());
+            }
+        }
+    }
+    map
+}
+
+fn is_translation_json_subpath(sub_rel: &str) -> bool {
+    sub_rel == "translation.json" || sub_rel.ends_with("/translation.json")
 }
 
 pub fn lookup_model_cache(
@@ -425,7 +445,7 @@ pub(super) fn is_allowed_model_artifact_rel(rel: &str) -> bool {
 }
 
 pub(super) fn is_allowed_extract_artifact_subpath(sub_rel: &str) -> bool {
-    sub_rel.ends_with(".lean") || sub_rel.ends_with(".llbc")
+    sub_rel.ends_with(".lean") || sub_rel.ends_with(".llbc") || is_translation_json_subpath(sub_rel)
 }
 
 pub(super) fn validate_extract_payload_rel<'a>(
@@ -450,7 +470,7 @@ pub(super) fn validate_extract_payload_rel<'a>(
         return Err(CacheIntegrityError::new(
             "extract",
             format!(
-                "disallowed extract artifact `{rel}` (only `.lean` and `.llbc` files are permitted)"
+                "disallowed extract artifact `{rel}` (only `.lean`, `.llbc`, and `translation.json` files are permitted)"
             ),
         ));
     }
@@ -471,6 +491,16 @@ pub(super) fn verify_extract_entry(
         EXTRACT_CACHE_SCHEMA,
         |m: &ExtractCacheManifest| (&m.schema, &m.cache_key),
     )?;
+    validate_extract_manifest_meta(&manifest, expected_crates)?;
+    verify_manifest_translation_binding(&manifest)?;
+    let verified_payloads = verify_and_read_payload_files(entry_dir, "extract", &manifest.files)?;
+    Ok((manifest, verified_payloads))
+}
+
+fn validate_extract_manifest_meta(
+    manifest: &ExtractCacheManifest,
+    expected_crates: &[CachedCrateMeta],
+) -> Result<(), CacheIntegrityError> {
     if manifest.exit_code != 0 || manifest.timed_out {
         return Err(CacheIntegrityError::new(
             "extract",
@@ -488,8 +518,33 @@ pub(super) fn verify_extract_entry(
     for rel in manifest.files.keys() {
         validate_extract_payload_rel(rel, &allowed_slots)?;
     }
-    let verified_payloads = verify_and_read_payload_files(entry_dir, "extract", &manifest.files)?;
-    Ok((manifest, verified_payloads))
+    Ok(())
+}
+
+fn verify_manifest_translation_binding(
+    manifest: &ExtractCacheManifest,
+) -> Result<(), CacheIntegrityError> {
+    if !manifest.translation_json_schema_version.is_empty()
+        && manifest.translation_json_schema_version != TRANSLATION_JSON_SCHEMA_VERSION
+    {
+        return Err(CacheIntegrityError::new(
+            "extract",
+            format!(
+                "cached extract entry translation_json_schema_version `{}` != `{TRANSLATION_JSON_SCHEMA_VERSION}`",
+                manifest.translation_json_schema_version
+            ),
+        ));
+    }
+    let actual_digests = collect_translation_json_digests(&manifest.files);
+    if !manifest.translation_json_sha256.is_empty()
+        && manifest.translation_json_sha256 != actual_digests
+    {
+        return Err(CacheIntegrityError::new(
+            "extract",
+            "cached extract entry translation_json_sha256 metadata disagrees with payload files",
+        ));
+    }
+    Ok(())
 }
 
 pub(super) fn verify_model_entry(

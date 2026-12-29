@@ -139,6 +139,7 @@ pub enum DiagnosticStage {
     LeanKernel,
     NanodaKernel,
     Coverage,
+    Callsite,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -174,6 +175,13 @@ pub enum RootCauseCategory {
     UnextractedFunction,
     StaleObligation,
     InvalidWaiver,
+    TranslationJsonError,
+    UnregisteredCallsite,
+    MissingCallsite,
+    ArgRoleMismatch,
+    UnsupportedCallConstruct,
+    PanicInsteadOfReject,
+    StaleReceipt,
     Unknown,
 }
 

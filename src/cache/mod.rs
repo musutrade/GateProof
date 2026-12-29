@@ -1,3 +1,4 @@
+use crate::callsite::TRANSLATION_JSON_SCHEMA_VERSION;
 use crate::cli::VerificationMode;
 use crate::process::CommandOutput;
 use crate::runtime::{sha256_bytes, RuntimeProfile};
@@ -184,6 +185,9 @@ pub struct ExtractCacheKeyInput<'a> {
     /// Stable canonical parent directory of the per-run isolated `TempDir` (excluding the
     /// random leaf directory name), closing host `TMPDIR` prefix drift across cold/warm runs.
     pub isolated_temp_parent: &'a str,
+    pub emit_translation_json: bool,
+    pub translation_json_schema_version: &'static str,
+    pub locked_aeneas_version: Option<&'a str>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -296,6 +300,12 @@ struct ExtractCacheManifest {
     stdout: String,
     stderr: String,
     files: BTreeMap<String, String>,
+    #[serde(default)]
+    translation_json_schema_version: String,
+    #[serde(default)]
+    translation_json_sha256: BTreeMap<String, String>,
+    #[serde(default)]
+    aeneas_version: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

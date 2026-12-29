@@ -1,4 +1,7 @@
 use crate::axioms::{validate_allowlist, DEFAULT_ALLOWED_AXIOMS};
+use crate::callsite::{
+    validate_callsite_contract_specs, CallsiteObligationSpec, CallsitePolicyConfig, SpecModuleDecl,
+};
 use crate::cli::VerificationMode;
 use crate::config::{
     AxiomsConfig, CrateConfig, LeanConfig, DEFAULT_HAX_TIMEOUT_SECS, DEFAULT_LEAN_TIMEOUT_SECS,
@@ -102,6 +105,12 @@ pub struct FormalContractFile {
     #[serde(default)]
     pub coverage: CoverageConfig,
     #[serde(default)]
+    pub callsite_policy: CallsitePolicyConfig,
+    #[serde(default)]
+    pub callsites: Vec<CallsiteObligationSpec>,
+    #[serde(default)]
+    pub spec_modules: Vec<SpecModuleDecl>,
+    #[serde(default)]
     pub theorems: Vec<TheoremChallenge>,
     #[serde(default)]
     pub obligations: Vec<FunctionObligation>,
@@ -143,6 +152,9 @@ pub struct ResolvedContract {
     pub runtime: ResolvedRuntimeConfig,
     pub allowed_axioms: BTreeSet<String>,
     pub coverage: CoverageConfig,
+    pub callsite_policy: CallsitePolicyConfig,
+    pub callsites: Vec<CallsiteObligationSpec>,
+    pub spec_modules: Vec<SpecModuleDecl>,
     pub theorems: Vec<TheoremChallenge>,
     pub obligations: BTreeMap<String, Vec<String>>,
     pub waivers: BTreeMap<String, FunctionWaiver>,
@@ -189,6 +201,12 @@ struct ValidatedContractDeps {
     runtime: ResolvedRuntimeConfig,
 }
 
+fn validate_contract_callsite_sections(parsed: &FormalContractFile) -> Result<()> {
+    let known_theorems: BTreeSet<&str> = parsed.theorems.iter().map(|t| t.name.as_str()).collect();
+    validate_callsite_contract_specs(&parsed.callsites, &known_theorems)?;
+    crate::callsite::modules::validate_spec_modules(&parsed.spec_modules, &known_theorems)
+}
+
 fn resolve_contract_deps(
     base_dir: &Path,
     parsed: &FormalContractFile,
@@ -196,10 +214,11 @@ fn resolve_contract_deps(
     let allowed_axioms = resolve_contract_axioms(&parsed.axioms.allowed)?;
     validate_theorems(&parsed.theorems)?;
     let obligations = validate_obligations(&parsed.obligations, &parsed.theorems)?;
+    validate_contract_callsite_sections(parsed)?;
     let waivers = validate_waivers(&parsed.waivers, &obligations)?;
     let prelude = load_optional_snapshot(base_dir, parsed.lean.prelude.as_deref())?;
     let helpers = load_snapshots(base_dir, &parsed.lean.helpers)?;
-    let specs = resolve_contract_specs(base_dir, &parsed.lean)?;
+    let specs = resolve_contract_specs_with_modules(base_dir, &parsed.lean, &parsed.spec_modules)?;
     let runtime = resolve_runtime_config(
         base_dir,
         parsed.lean.runtime_profile,
@@ -255,6 +274,9 @@ pub fn load_formal_contract(path: &Path) -> Result<ResolvedContract> {
         runtime: deps.runtime,
         allowed_axioms: deps.allowed_axioms,
         coverage: parsed.coverage,
+        callsite_policy: parsed.callsite_policy,
+        callsites: parsed.callsites,
+        spec_modules: parsed.spec_modules,
         theorems: parsed.theorems,
         obligations: deps.obligations,
         waivers: deps.waivers,

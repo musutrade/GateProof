@@ -261,6 +261,9 @@ pub(super) fn cache_corruption_outcome(
         static_diagnostics: Vec::new(),
         model_cache_report,
         cache_integrity_error: Some(cache_err),
+        submodule_layout: None,
+        solution_compile_output: String::new(),
+        solution_sources: Vec::new(),
     }
 }
 
@@ -364,6 +367,9 @@ pub(super) fn static_rejection_outcome(
             CacheLayerReport::disabled()
         },
         cache_integrity_error: None,
+        submodule_layout: None,
+        solution_compile_output: String::new(),
+        solution_sources: Vec::new(),
     }
 }
 

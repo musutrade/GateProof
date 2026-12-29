@@ -476,3 +476,66 @@ fn cache_report_helpers_and_key_validation_cover_variants() {
         .message
         .contains("invalid cache key"));
 }
+
+#[test]
+fn extract_cache_binds_and_verifies_translation_json_schema_and_digest() {
+    let tmp = TempDir::new().unwrap();
+    let cache_root = tmp.path().join("cache");
+    fs::create_dir(&cache_root).unwrap();
+    let iso_dir = tmp.path().join("iso_tj");
+    let lean_dir = iso_dir.join("proofs/lean");
+    fs::create_dir_all(lean_dir.join("Demo/Extraction")).unwrap();
+    fs::write(lean_dir.join("Demo/Extraction/Funs.lean"), b"def f := 1\n").unwrap();
+    fs::write(lean_dir.join("translation.json"), br#"{"crate":"demo"}"#).unwrap();
+
+    let key = valid_hex_key('9');
+    let slots = vec![ExtractCrateSlot {
+        slot_id: "target".to_string(),
+        package_name: "demo",
+        crate_ident: "demo",
+        rel_dir: ".",
+        isolated_dir: &iso_dir,
+    }];
+    let stored = store_extract_cache(&cache_root, &key, &slots, &ok_cmd("ok")).unwrap();
+    assert_eq!(stored, CacheStoreOutcome::Published { verified_files: 2 });
+
+    let restore_dir = tmp.path().join("restored_tj");
+    fs::create_dir(&restore_dir).unwrap();
+    let restore_slots = vec![ExtractCrateSlot {
+        slot_id: "target".to_string(),
+        package_name: "demo",
+        crate_ident: "demo",
+        rel_dir: ".",
+        isolated_dir: &restore_dir,
+    }];
+    let hit = lookup_extract_cache(&cache_root, &key, &restore_slots).unwrap();
+    assert!(matches!(hit, ExtractCacheLookup::Hit(r) if r.verified_files == 2));
+    assert!(restore_dir.join("proofs/lean/translation.json").is_file());
+
+    // Tampering schema version in entry.json fails closed.
+    let entry_dir = cache_root.join("extract/v1").join(&key);
+    let mut manifest: ExtractCacheManifest =
+        serde_json::from_slice(&fs::read(entry_dir.join("entry.json")).unwrap()).unwrap();
+    manifest.translation_json_schema_version = "wrong/v99".to_string();
+    let raw = serde_json::to_vec(&manifest).unwrap();
+    fs::write(entry_dir.join("entry.json"), &raw).unwrap();
+    fs::write(entry_dir.join("entry.json.sha256"), sha256_bytes(&raw)).unwrap();
+    assert!(lookup_extract_cache(&cache_root, &key, &restore_slots)
+        .unwrap_err()
+        .message
+        .contains("translation_json_schema_version"));
+
+    // Tampering translation_json_sha256 metadata disagrees with payload and fails closed.
+    manifest.translation_json_schema_version =
+        crate::callsite::TRANSLATION_JSON_SCHEMA_VERSION.to_string();
+    manifest
+        .translation_json_sha256
+        .insert("target".to_string(), valid_hex_key('0'));
+    let raw2 = serde_json::to_vec(&manifest).unwrap();
+    fs::write(entry_dir.join("entry.json"), &raw2).unwrap();
+    fs::write(entry_dir.join("entry.json.sha256"), sha256_bytes(&raw2)).unwrap();
+    assert!(lookup_extract_cache(&cache_root, &key, &restore_slots)
+        .unwrap_err()
+        .message
+        .contains("translation_json_sha256"));
+}
