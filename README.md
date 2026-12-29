@@ -1,6 +1,6 @@
-# GateProof (`gateprobes-rust-lean`)
+# GateProof (`gateprobes-rust-lean` v0.1.0)
 
-Pure-Rust formal verification engine for **GateHouse** that integrates
+Pure-Rust formal verification engine for **GateHouse** (`Cargo.toml` / `plugin.json` `0.1.0`) that integrates
 **Rust -> Lean 4** extraction, obligation coverage, and dual-kernel proof
 verification into Harness-Gate Schema v2 workflows (`#![forbid(unsafe_code)]`,
 zero Python runtime dependency).
@@ -31,6 +31,14 @@ gateprobes-rust-lean verify \
   --contract proofs/formal-contract.toml \
   --baseline-contract /trusted/base/proofs/formal-contract.toml \
   --require-baseline
+
+# Opt-in incremental Lean sub-module `.olean` reuse (default remains `full_group`)
+gateprobes-rust-lean verify \
+  --contract proofs/formal-contract.toml \
+  --baseline-contract /trusted/base/proofs/formal-contract.toml \
+  --require-baseline \
+  --cache-dir /path/to/cache \
+  --incremental
 ```
 
 ## Runtime Profiles & Staged Diagnostics (G0–G1)
@@ -140,6 +148,64 @@ gateprobes-rust-lean verify \
     path traversal, unexpected extra file, missing file, digest mismatch, or
     overlap with a read-only frozen runtime bundle Fail-Closed
     (`cache_integrity_error`, `verified_theorems = 0`, exit 1).
+
+## Callsite Anchors, Lean Sub-Modules & Failure Attribution (#2)
+
+- **Fail-closed `translation.json` & G4 cache binding**: Extraction passes
+  `--aeneas-args=... -emit-json` and validates `translation.json` against
+  `aeneas-translation-json/v1` (pinned Aeneas version, crate match, unique
+  `def_id` and local `lean_name`, valid source spans). G4 extract caching binds
+  `emit_translation_json`, `translation_json_schema_version`, and
+  `locked_aeneas_version` into the cache key and verifies
+  `translation_json_sha256` on restore.
+- **Per-callsite inventory & `branch_path_signature` anchors**: Builds a full
+  `gateproof-callsite-inventory/v1` anchoring every project-local callsite by
+  `(caller_def_path, callee_def_path, branch_path_signature, ordinal_in_branch)`
+  with normalized `branch-path-sig/v1` paths (`bool:true`/`bool:false`,
+  `variant:<adt>#<idx>`, `int:<type>:<val>`, `otherwise`, `root`) paired with
+  host-pinned `obligation_id` entries in `[[callsites]]` (see
+  `docs/callsite-branch-signature.md`). Enforces argument-role constraints
+  (`ArgRoleSpec`) to catch argument-order swaps even when result theorems prove.
+- **Compositional Lean sub-module `.olean` layout**: Explicit `[[spec_modules]]`
+  (or `[callsite_policy].submodule_layout = true`, `lean-submodule-layout/v1`)
+  renders leaf-to-entry `Solution/<ModuleName>.lean` units compiled in
+  topological `layer_depth` order to `out/Solution/<ModuleName>.olean`, while
+  `Challenge.lean` imports only `Model` and root `Solution` is verified
+  identically across `strict` and `critical` modes.
+- **Per-callsite failure attribution & safe whole-group re-verification**:
+  Emits `gateproof-callsite-diagnostics/v1` classifying theorems and callsites
+  as `passed`, `primary_failure`, `blocked_by_dependency`, `not_run`, or
+  `unknown`, isolating Lean error-recovery synthetic `sorry`/`sorryAx` lines
+  from real kernel verdicts. Safe whole-group re-verification checks baseline
+  callsite policy and binds reports via `gateproof-verification-receipt/v1`.
+
+## Dependency-Driven Incremental Re-Verification (#3)
+
+- **Opt-in `--incremental` CLI flag (default `full_group`)**: Incremental Lean
+  sub-module `.olean` reuse is strictly opt-in via `verify --incremental`;
+  default execution remains `full_group` per the benefit stability gate
+  (`BenefitGateConfig` / `evaluate_incremental_benefit`).
+- **Bidirectional dependency reverse-closure**: Computes the affected set over
+  the union of baseline and candidate dependency graphs (`gateprobes-dep-graph/v1`),
+  propagating reverse dependencies across Rust functions, callsites, explicit
+  theorems, helper lemmas, Lean sub-modules, `Model`, runtime, and contract
+  groups. Any unknown dependency, version mismatch, baseline migration, or cache
+  corruption fails closed to `full_group` with explicit `fallback_events`.
+- **Version-bound artifact keys & fresh candidate receipts**: Binds plugin
+  version, `translation_json_schema_version`, `locked_aeneas_version`,
+  `branch_path_signature_version`, `module_layout_version`, toolchain/runtime
+  digests, contract/model digests, and exact imported `.olean` SHA-256s into
+  `gateprobes-incremental-key/v1` and `gateprobes-solution-module-cache/v1`.
+  Enforces `verdicts_cached = false`, regenerates the full callsite inventory
+  every run, executes live Lean (and `nanoda_bin` in `critical`) kernels, and
+  mints a fresh `gateprobes-incremental-receipt/v1` (`CandidateReceipt`) per
+  candidate.
+- **6-stage profiling & equivalence verification**: Records `SixStageTimings`
+  (`charon`, `aeneas`, `Model.olean`, `Solution` sub-modules, `comparator`,
+  `nanoda`) separating fixed tool/kernel startup from saveable proof compile
+  cost, plus module hit rate (`hit_rate_bps`) and RSS snapshots. Full-vs-incremental
+  equivalence verification enforces identical pass/fail verdicts, theorem sets,
+  and kernel states before any incremental path is eligible.
 
 ## Trust boundaries & anti-downgrade policy
 
