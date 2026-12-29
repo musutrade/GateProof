@@ -1,0 +1,136 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: Build, verify, and upload release archive artifact without publishing a GitHub Release
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  package-linux-amd64:
+    name: Build & Package Immutable Linux Release
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@4360b52568e2003a75bf9bc1d59f33a8e3fc893c # stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Verify version metadata and tag alignment
+        id: meta
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json, os, tomllib
+          from pathlib import Path
+
+          cargo_ver = tomllib.loads(Path("Cargo.toml").read_text())["package"]["version"]
+          plugin = json.loads(Path("plugin.json").read_text())
+          plugin_ver = plugin["version"]
+          exe_name = plugin["executable"]
+
+          if cargo_ver != plugin_ver:
+              raise SystemExit(f"Version mismatch: Cargo.toml={cargo_ver} vs plugin.json={plugin_ver}")
+
+          ref_name = os.environ.get("GITHUB_REF_NAME", "")
+          event_name = os.environ.get("GITHUB_EVENT_NAME", "")
+          if event_name == "push" and ref_name != f"v{cargo_ver}":
+              raise SystemExit(f"Tag {ref_name} does not match package version v{cargo_ver}")
+
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
+              fh.write(f"version={cargo_ver}\n")
+              fh.write(f"executable={exe_name}\n")
+          PY
+
+      - name: Pre-release quality checks
+        run: |
+          set -euo pipefail
+          cargo fmt -- --check
+          cargo clippy --locked --all-targets -- -D warnings
+          python3 scripts/check_module_hygiene.py
+          cargo test --locked
+
+      - name: Build release binary
+        run: cargo build --locked --release
+
+      - name: Package immutable archive and checksums
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+          EXECUTABLE: ${{ steps.meta.outputs.executable }}
+        run: |
+          set -euo pipefail
+          dist="$RUNNER_TEMP/gateproof-dist"
+          stage="$dist/stage/${EXECUTABLE}-${VERSION}-linux-amd64"
+          mkdir -p "$stage"
+          cp "target/release/${EXECUTABLE}" "$stage/${EXECUTABLE}"
+          chmod 0755 "$stage/${EXECUTABLE}"
+          cp plugin.json LICENSE README.md "$stage/"
+
+          archive_name="${EXECUTABLE}-${VERSION}-linux-amd64.tar.gz"
+          tar --sort=name --mtime='UTC 2020-01-01' --owner=0 --group=0 --numeric-owner \
+            -C "$dist/stage" -czf "$dist/${archive_name}" "${EXECUTABLE}-${VERSION}-linux-amd64"
+
+          bin_sha=$(sha256sum "$stage/${EXECUTABLE}" | awk '{print $1}')
+          arc_sha=$(sha256sum "$dist/${archive_name}" | awk '{print $1}')
+          (cd "$dist" && sha256sum "${archive_name}" > SHA256SUMS.txt)
+
+          python3 - <<PY > "$dist/release-manifest.json"
+          import json, os
+          print(json.dumps({
+              "schema": "gateproof-release-manifest/v1",
+              "repository": os.environ["GITHUB_REPOSITORY"],
+              "commit": os.environ["GITHUB_SHA"],
+              "version": os.environ["VERSION"],
+              "platform": "linux-amd64",
+              "executable": os.environ["EXECUTABLE"],
+              "binary_sha256": "${bin_sha}",
+              "archive": "${archive_name}",
+              "archive_sha256": "${arc_sha}",
+          }, indent=2))
+          PY
+
+          (cd "$dist" && sha256sum release-manifest.json >> SHA256SUMS.txt)
+          cat "$dist/release-manifest.json"
+          cat "$dist/SHA256SUMS.txt"
+
+      - name: Upload packaged release artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: gateproof-${{ steps.meta.outputs.version }}-linux-amd64
+          path: |
+            ${{ runner.temp }}/gateproof-dist/*.tar.gz
+            ${{ runner.temp }}/gateproof-dist/release-manifest.json
+            ${{ runner.temp }}/gateproof-dist/SHA256SUMS.txt
+
+      - name: Publish GitHub Release (tag push only)
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.meta.outputs.version }}
+          EXECUTABLE: ${{ steps.meta.outputs.executable }}
+        run: |
+          set -euo pipefail
+          dist="$RUNNER_TEMP/gateproof-dist"
+          gh release create "v${VERSION}" \
+            "$dist/${EXECUTABLE}-${VERSION}-linux-amd64.tar.gz" \
+            "$dist/release-manifest.json" \
+            "$dist/SHA256SUMS.txt" \
+            --verify-tag \
+            --title "GateProof v${VERSION}" \
+            --generate-notes
