@@ -233,6 +233,28 @@ gateprobes-rust-lean verify \
   Lean/`nanoda_bin` kernels verify the **declared theorem statements** (not
   unstated business semantics).
 
+### Formal vs. non-formal verification boundary
+
+Not everything in Rust belongs in Lean 4. GateProof targets pure, deterministic,
+zero-I/O, `#![forbid(unsafe_code)]` decision kernels inside an offline
+workspace-internal closure. Functions or crates blocked by heavy external
+registry/Git dependencies, `dyn Trait` dispatch, opaque stdlib stubs,
+`build.rs`/proc-macros, or OS/DB/I/O boundaries should be **explicitly excluded**
+from mandatory Lean 4 verification rather than forced through fragile extraction
+workarounds or unverified axioms:
+
+- **Honest exclusion, never fake `PASS`**: Excluded code is recorded as non-formal
+  (never counted as Lean `PASS`, never hidden via empty `pending_obligations` or
+  synthetic `sorryAx`) and scope changes require independent baseline re-approval.
+- **Alternative assurance + pure kernel extraction**: Production workspaces with
+  heavy runtime dependencies should extract core decision logic into a
+  zero-external-dependency workspace kernel crate called directly by production
+  targets, while governing excluded I/O shells with integration, concurrency/DB,
+  OS fault-injection, fuzz/property tests, mutant wiring checks, and CRAP `<= 10`.
+- See [docs/verification-boundaries.md](docs/verification-boundaries.md) for the
+  full normative stop boundary, exclusion taxonomy, 4-layer call-chain binding
+  pattern, and quick decision checklist.
+
 ## Self-Governance & CRAP Gate
 
 `GateProof` dogfoods **GateHouse (`harness-gate 0.15.2`)** together with
